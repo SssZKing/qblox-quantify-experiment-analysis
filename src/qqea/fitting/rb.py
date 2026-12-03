@@ -236,6 +236,7 @@ class RBAnalysis(SingleQubitTimedomainAnalysis):
         (self.alpha,) = popt
 
         # Convert alpha to r as defined in eq.(1) of arxiv:1712.06550
+        # Known: always the single-qubit error per Clifford; a two-qubit RB fit would need n_qubits=2. Left as is.
         self.r = _error_per_clifford(alpha=self.alpha, n_qubits=1)
         # Since the measurement is 2D, seed setpoints [A,B] and m setpoints
         # [1,2,3] will give m_values for this batch of [1,2,3,1,2,3], but we

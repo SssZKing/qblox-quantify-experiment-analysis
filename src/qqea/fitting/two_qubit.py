@@ -99,7 +99,7 @@ def iswap_theta_p_fit(dataset, plot=False):
     decays are kept separate on purpose: tau1 is excitation lost to T1 (both
     qubits -> ground), tau2 is lost swap contrast. Folding them into one
     envelope that decays to the mixed state forces theta_p to fake the
-    population loss and leaves a spurious floor of ~0.004 pi at every duration.
+    population loss and leaves a spurious floor at every duration.
 
     cos(2 N theta_p) is identical for pi/2 + delta and pi/2 - delta, so one
     duration only yields |delta|, and delta = 0 is a stationary point of the
@@ -250,8 +250,7 @@ def rpe_rate_fit(dataset, channel='y0', plot=False):
     projection cannot tell ``+w`` from ``-w``, nor ``w`` from ``360 - w``, so
     this returns a magnitude; the caller resolves the sign (e.g. from a +/-
     offset bracket). The fit is multi-started over ``w`` because a single
-    start lands in local minima (115.93 deg instead of 90.7 deg on RPE_d,
-    cell 644).
+    start lands in local minima.
 
     Near ``w = 0`` or ``180`` one projection cannot separate slow rotation
     from decay, and the rate error blows up -- the gate below rejects those.
@@ -340,7 +339,7 @@ def rpe_quadrature_fit(dataset_x, dataset_y, psi_range=(-180.0, 180.0), channel=
     ``psi`` near 0 or 180 deg, where a single projection cannot separate
     rotation from decay. Points with ``m = 0`` are excluded from the fit.
 
-    Sign convention (measured 2026-10-02 with +/-20 deg offsets on the edge):
+    Sign convention (checked with known +/- offsets on the edge):
     the correction to add to the edge equals the reading -- ``psi - 180`` on
     the sum for RPE_theta_sum, ``psi`` on the difference for RPE_f.
 

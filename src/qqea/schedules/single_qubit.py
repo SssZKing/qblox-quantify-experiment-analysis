@@ -1,5 +1,16 @@
+"""Single-qubit, readout, spectroscopy, e-f and SNAIL / pump schedule builders.
+
+TWPA pump marker: builders that read out with a gate-level ``Measure`` add only the ``Measure`` (and a 4 ns idle after
+it); the marker of every such readout comes from the device-compilation pass of
+:func:`qqea.schedules.twpa.install_twpa_measure`, installed once per ``QuantumDevice`` instance (it also follows each
+element's ``twpa_pump`` setting). Without the pass these readouts do not gate the pump. Builders with a pulse-level
+readout (readout pulse plus acquisition: the time-of-flight, spectroscopy, cavity, IQ and raw-trace builders) add
+their marker themselves; the pass leaves a schedule level that already has one alone.
+"""
+
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, List, Literal, Optional, Union
 
 import numpy as np
@@ -22,44 +33,45 @@ from quantify_scheduler.operations.pulse_library import (
 from quantify_scheduler.resources import ClockResource
 from quantify_scheduler.schedules.schedule import Schedule
 
+from qqea.schedules import settings
+from qqea.schedules.active_reset import add_active_reset
+from qqea.schedules.elements import RXY12_DEFAULT_DURATION, element_rxy12
 from qqea.schedules.twpa import (
     TWPA_DELAY,
     TWPA_RINGUP,
     TWPA_TAIL,
     add_twpa_marker,
-    max_readout_duration,
-    measure_with_twpa,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
     from qcodes.instrument import Instrument
+    from quantify_scheduler.device_under_test.quantum_device import QuantumDevice
     from quantify_scheduler.device_under_test.transmon_element import (
         BasicTransmonElement,
     )
+    from quantify_scheduler.instrument_coordinator import InstrumentCoordinator
 
 STARK_LEAD = 10e-6  # Stark tone turns on this long before the end of Reset
 
-# e-f guassian pulse
-# E2F_DURATION=400e-9
-# E2F_G_AMP=0.22474349565127685
+def _e2f_pulse(qubit, amp: float | None, duration: float | None, needed: bool = True) -> tuple[float | None, float]:
+    """e-f Gaussian pulse amplitude and duration of ``qubit`` (an element or its name).
 
-# e-f guassian pulse Q1
-E2F_DURATION = 400e-9
-E2F_G_AMP = 0.28971234624362635
-
-# e-f guassian pulse Q2
-# E2F_DURATION = 200e-9
-# E2F_G_AMP = 0.38808960669708015
-
-# # e-f square pulse
-# E2F_DURATION=400e-9
-# E2F_G_AMP=0.07048438715164222
-
-def _e2f_pulse(amp: float | None, duration: float | None) -> tuple[float, float]:
-    """e-f Gaussian pulse amplitude and duration, defaulting to E2F_G_AMP and E2F_DURATION."""
-    return (E2F_G_AMP if amp is None else amp, E2F_DURATION if duration is None else duration)
+    An explicit ``amp`` / ``duration`` wins; otherwise the element's ``rxy12`` submodule
+    (:mod:`qqea.schedules.elements`) gives them; the duration falls back to ``RXY12_DEFAULT_DURATION``. Raises if no
+    amplitude is set and the schedule plays the e-f pulse (``needed``); a schedule without it gets ``None``.
+    """
+    sub = element_rxy12(qubit)
+    if amp is None and sub is not None and math.isfinite(sub.amp180()):
+        amp = sub.amp180()
+    if duration is None:
+        duration = sub.duration() if sub is not None else RXY12_DEFAULT_DURATION
+    if amp is None and needed:
+        name = getattr(qubit, "name", qubit)
+        raise ValueError(f"e-f pulse amplitude of {name} not set: pass e2f_amp=... or set {name}.rxy12.amp180 "
+                         "(qqea.schedules.elements.add_rxy12)")
+    return amp, duration
 
 
 def _broadcast_amp_duration(amp, duration) -> tuple[np.ndarray, np.ndarray]:
@@ -447,7 +459,6 @@ def multiplexed_two_tone_spec_sched_nco(
     repetitions: int = 1,
 ) -> Schedule:
 
-    readout_duration = qubits[0].measure.pulse_duration()
     acquisition_delay = qubits[0].measure.acq_delay()
     qubits = [qubit.name for qubit in qubits]
     spec_ports = [f"{qubit}:mw" for qubit in qubits]
@@ -504,12 +515,7 @@ def multiplexed_two_tone_spec_sched_nco(
             )
 
             if acq_channel == 0:
-                add_twpa_marker(
-                    schedule,
-                    ro_pulse,
-                    qubits[acq_channel] + ":switch",
-                    readout_duration,
-                )
+                schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
     
                 schedule.add(IdlePulse(duration=4e-9))
         
@@ -525,7 +531,6 @@ def rabi_sched(
     repetitions: int = 1,
 ) -> Schedule:
 
-    readout_duration = qubit.measure.pulse_duration()
     qubit = qubit.name
     
     amps, durations = _broadcast_amp_duration(pulse_amp, pulse_duration)
@@ -554,14 +559,8 @@ def rabi_sched(
         )
 
         # N.B. acq_channel is not specified
-        measure_with_twpa(
-            schedule,
-            qubit,
-            readout_duration=readout_duration,
-            acq_index=i,
-            label=f"Measurement {i}",
-            marker_label=f"TWPA_mark {i})",
-        )
+        ro_pulse = schedule.add(Measure(qubit, acq_index=i), label=f"Measurement {i}")
+        schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
 
         schedule.add(IdlePulse(duration=4e-9), label=f"end {i}")
 
@@ -578,7 +577,6 @@ def rabi_amplification(
     repetitions: int = 1,
 ) -> Schedule:
 
-    readout_duration = qubit.measure.pulse_duration()
     qubit = qubit.name
     
     amps, durations = _broadcast_amp_duration(pulse_amp, pulse_duration)
@@ -608,14 +606,8 @@ def rabi_amplification(
             )
 
         # N.B. acq_channel is not specified
-        measure_with_twpa(
-            schedule,
-            qubit,
-            readout_duration=readout_duration,
-            acq_index=i,
-            label=f"Measurement {i}",
-            marker_label=f"TWPA_mark {i})",
-        )
+        ro_pulse = schedule.add(Measure(qubit, acq_index=i), label=f"Measurement {i}")
+        schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
 
         schedule.add(IdlePulse(duration=4e-9), label=f"end {i}")
 
@@ -631,7 +623,6 @@ def ramsey_sched(
     repetitions: int = 1,
 ) -> Schedule:
 
-    readout_duration = qubit.measure.pulse_duration()
     qubit = qubit.name
     
     # ensure times is an iterable when passing floats.
@@ -663,15 +654,8 @@ def ramsey_sched(
         schedule.add(
             Rxy(theta=90, phi=recovery_phase, qubit=qubit), ref_pt="start", rel_time=tau
         )
-        measure_with_twpa(
-            schedule,
-            qubit,
-            readout_duration=readout_duration,
-            acq_index=i,
-            acq_protocol=acq_protocol,
-            label=f"Measurement {i}",
-            marker_label=f"TWPA_mark {i})",
-        )
+        ro_pulse = schedule.add(Measure(qubit, acq_index=i, acq_protocol=acq_protocol), label=f"Measurement {i}")
+        schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
 
         schedule.add(IdlePulse(duration=4e-9), label=f"end {i}")
 
@@ -749,7 +733,6 @@ def stark_ramsey_sched(
     ``times`` are start-to-start delays as in ``ramsey_sched``.
     """
 
-    readout_duration = qubit.measure.pulse_duration()
     if qubit.reset.duration() < STARK_LEAD:
         raise ValueError(
             f"reset.duration ({qubit.reset.duration()}) must be >= STARK_LEAD ({STARK_LEAD})"
@@ -777,13 +760,7 @@ def stark_ramsey_sched(
             schedule, qubit, reset, ro_pulse, stark_amp, stark_freq, label=f"{i}"
         )
 
-        add_twpa_marker(
-            schedule,
-            ro_pulse,
-            qubit + ":switch",
-            readout_duration,
-            label=f"TWPA_mark {i})",
-        )
+        schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
 
         schedule.add(IdlePulse(duration=4e-9), label=f"end {i}")
 
@@ -801,7 +778,6 @@ def coupled_ramsey_sched(
     repetitions: int = 1,
 ) -> Schedule:
 
-    readout_duration = qubit.measure.pulse_duration()
     qubit = qubit.name
     qubit_c = qubit_c.name
     
@@ -837,15 +813,8 @@ def coupled_ramsey_sched(
         #     rel_time=-38e-9,
         # )
 
-        measure_with_twpa(
-            schedule,
-            qubit,
-            readout_duration=readout_duration,
-            acq_index=i,
-            acq_protocol=acq_protocol,
-            label=f"Measurement {i}",
-            marker_label=f"TWPA_mark {i})",
-        )
+        ro_pulse = schedule.add(Measure(qubit, acq_index=i, acq_protocol=acq_protocol), label=f"Measurement {i}")
+        schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
 
         schedule.add(IdlePulse(duration=4e-9), label=f"end {i}")
         
@@ -860,7 +829,6 @@ def coupled_phase_ramsey_sched(
     repetitions: int = 1,
 ) -> Schedule:
 
-    readout_duration = qubit.measure.pulse_duration()
     qubit = qubit.name
     qubit_c = qubit_c.name
     
@@ -895,14 +863,8 @@ def coupled_phase_ramsey_sched(
             rel_time=-38e-9,
         )
 
-        measure_with_twpa(
-            schedule,
-            qubit,
-            readout_duration=readout_duration,
-            acq_index=i,
-            label=f"Measurement {i}",
-            marker_label=f"TWPA_mark {i})",
-        )
+        ro_pulse = schedule.add(Measure(qubit, acq_index=i), label=f"Measurement {i}")
+        schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
 
         schedule.add(IdlePulse(duration=4e-9), label=f"end {i}")
         
@@ -917,7 +879,6 @@ def echo_sched(
     ] = "SSBIntegrationComplex",
 ) -> Schedule:
     
-    readout_duration = qubit.measure.pulse_duration()
     qubit = qubit.name
 
     # ensure times is an iterable when passing floats.
@@ -930,15 +891,8 @@ def echo_sched(
         schedule.add(X90(qubit))
         schedule.add(X(qubit), ref_pt="end", rel_time=tau / 2)
         schedule.add(X90(qubit), ref_pt="end", rel_time=tau / 2)
-        measure_with_twpa(
-            schedule,
-            qubit,
-            readout_duration=readout_duration,
-            acq_protocol=acq_protocol,
-            acq_index=i,
-            label=f"Measurement {i}",
-            marker_label=f"TWPA_mark {i})",
-        )
+        ro_pulse = schedule.add(Measure(qubit, acq_protocol=acq_protocol, acq_index=i), label=f"Measurement {i}")
+        schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
 
         schedule.add(IdlePulse(duration=4e-9), label=f"end {i}")
     return schedule
@@ -952,7 +906,6 @@ def t1_sched(
     ] = "SSBIntegrationComplex",
 ) -> Schedule:
     
-    readout_duration = qubit.measure.pulse_duration()
     qubit = qubit.name
     
     # ensure times is an iterable when passing floats.
@@ -964,17 +917,13 @@ def t1_sched(
         schedule.add(Reset(qubit), label=f"Reset {i}")
         schedule.add(X(qubit), label=f"pi {i}")
 
-        measure_with_twpa(
-            schedule,
-            qubit,
-            readout_duration=readout_duration,
-            acq_index=i,
-            acq_protocol=acq_protocol,
+        ro_pulse = schedule.add(
+            Measure(qubit, acq_index=i, acq_protocol=acq_protocol),
             ref_pt="end",
             rel_time=tau,
             label=f"Measurement {i}",
-            marker_label=f"TWPA_mark {i})",
         )
+        schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
 
         schedule.add(IdlePulse(duration=4e-9), label=f"end {i}")
     return schedule
@@ -990,7 +939,6 @@ def t1_and_t2(
     ] = "SSBIntegrationComplex",
 ) -> Schedule:
     
-    readout_duration = qubit.measure.pulse_duration()
     qubit = qubit.name
     
     # ensure times is an iterable when passing floats.
@@ -1028,13 +976,7 @@ def t1_and_t2(
             )
             ro_pulse = schedule.add(Measure(qubit, acq_index=i, acq_protocol=acq_protocol), label=f"Measurement {i}")
 
-        add_twpa_marker(
-            schedule,
-            ro_pulse,
-            qubit + ":switch",
-            readout_duration,
-            label=f"TWPA_mark {i})",
-        )
+        schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
 
         schedule.add(IdlePulse(duration=4e-9), label=f"end {i}")
     return schedule
@@ -1056,7 +998,6 @@ def multi_qubit_t1_and_t2(
         qubits = [q for q in qubit_specifier]
 
     qubit_names = [qubit.name for qubit in qubits]
-    readout_duration = max_readout_duration(qubits)
     
     # ensure times is an iterable when passing floats.
     times = np.asarray(times)
@@ -1092,7 +1033,7 @@ def multi_qubit_t1_and_t2(
                 )
                 ro_pulse = schedule.add(Measure(qubit, acq_index=i, acq_protocol=acq_protocol))
 
-            add_twpa_marker(schedule, ro_pulse, qubit + ":switch", readout_duration)
+            schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
 
             schedule.add(IdlePulse(duration=4e-9))
     return schedule
@@ -1106,7 +1047,6 @@ def multiplexed_readout_calibration_sched(
     ] = "SSBIntegrationComplex",
 ) -> Schedule:
 
-    readout_duration = max_readout_duration(qubits)
 
     qubit_names = [q.name for q in qubits]
     schedule = Schedule(f"Multiplexed readout calibration (TWPA)", repetitions)
@@ -1121,16 +1061,11 @@ def multiplexed_readout_calibration_sched(
         else:
             raise ValueError(f"Prepared state ({prep_state}) must be either 0 or 1.")
             
-        measure_with_twpa(
-            schedule,
-            *qubit_names,
-            readout_duration=readout_duration,
-            acq_index=i,
-            bin_mode=BinMode.APPEND,
-            acq_protocol=acq_protocol,
+        ro_pulse = schedule.add(
+            Measure(*qubit_names, acq_index=i, bin_mode=BinMode.APPEND, acq_protocol=acq_protocol),
             label=f"Measurement {i}",
-            marker_label=f"TWPA_mark {i})",
         )
+        schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
 
         schedule.add(IdlePulse(duration=4e-9), label=f"end {i}")
     return schedule
@@ -1145,9 +1080,9 @@ def readout_calibration_sched(
     e2f_amp: float | None = None,
     e2f_duration: float | None = None,
 ) -> Schedule:
-    e2f_amp, e2f_duration = _e2f_pulse(e2f_amp, e2f_duration)
+    prepared_states = list(prepared_states)
+    e2f_amp, e2f_duration = _e2f_pulse(qubit, e2f_amp, e2f_duration, needed=2 in prepared_states)
 
-    readout_duration = qubit.measure.pulse_duration()
     qubit = qubit.name
     
     schedule = Schedule(f"Readout calibration {qubit}, {prepared_states}(TWPA)", repetitions)
@@ -1185,13 +1120,7 @@ def readout_calibration_sched(
 
         schedule.add(ResetClockPhase(clock=f"{qubit}.ro"), ref_op=ro_pulse, ref_pt="start", rel_time=-4e-9)
 
-        add_twpa_marker(
-            schedule,
-            ro_pulse,
-            qubit + ":switch",
-            readout_duration,
-            label=f"TWPA_mark {i})",
-        )
+        schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
 
         schedule.add(IdlePulse(duration=4e-9), label=f"end {i}")
     return schedule
@@ -1204,7 +1133,6 @@ def allxy_sched(
     element_select_idx: Union[np.ndarray, int] = np.arange(21),
     repetitions: int = 1,
 ) -> Schedule:
-    readout_duration = qubit.measure.pulse_duration()
     qubit = qubit.name
     
     element_idxs = np.asarray(element_select_idx)
@@ -1250,14 +1178,8 @@ def allxy_sched(
         schedule.add(Reset(qubit), label=f"Reset {i}")
         schedule.add(Rxy(qubit=qubit, theta=th0, phi=phi0))
         schedule.add(Rxy(qubit=qubit, theta=th1, phi=phi1))
-        measure_with_twpa(
-            schedule,
-            qubit,
-            readout_duration=readout_duration,
-            acq_index=i,
-            label=f"Measurement {i}",
-            marker_label=f"TWPA_mark {i})",
-        )
+        ro_pulse = schedule.add(Measure(qubit, acq_index=i), label=f"Measurement {i}")
+        schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
 
         schedule.add(IdlePulse(duration=4e-9), label=f"end {i}")
     return schedule
@@ -1346,7 +1268,6 @@ def f_state_spec_sched_nco(
     repetitions: int = 1,
 ) -> Schedule:
 
-    readout_duration = qubit.measure.pulse_duration()
     qubit = qubit.name
     
     schedule = Schedule("f state spectroscopy (NCO sweep)(TWPA)", repetitions)
@@ -1373,14 +1294,8 @@ def f_state_spec_sched_nco(
             label=f"spec_pulse {i}",
         )
         
-        measure_with_twpa(
-            schedule,
-            qubit,
-            readout_duration=readout_duration,
-            acq_index=i,
-            label=f"Measurement {i}",
-            marker_label=f"TWPA_mark {i})",
-        )
+        ro_pulse = schedule.add(Measure(qubit, acq_index=i), label=f"Measurement {i}")
+        schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
 
         schedule.add(IdlePulse(duration=4e-9), label=f"end {i}")
 
@@ -1396,7 +1311,6 @@ def f_state_rabi_sched(
     repetitions: int = 1,
 ) -> Schedule:
 
-    readout_duration = qubit.measure.pulse_duration()
     qubit = qubit.name
     
     amps, durations = _broadcast_amp_duration(pulse_amp, pulse_duration)
@@ -1425,25 +1339,10 @@ def f_state_rabi_sched(
             ),
             label=f"Rabi_pulse {i}",
         )
-        # square_pulse = schedule.add(
-        #     SquarePulse(
-        #         duration=duration,
-        #         amp=amp,
-        #         port=port,
-        #         clock=clock,
-        #     ),
-        #     label=f"Spuare_pulse {i}",
-        # )
         
         # N.B. acq_channel is not specified
-        measure_with_twpa(
-            schedule,
-            qubit,
-            readout_duration=readout_duration,
-            acq_index=i,
-            label=f"Measurement {i}",
-            marker_label=f"TWPA_mark {i})",
-        )
+        ro_pulse = schedule.add(Measure(qubit, acq_index=i), label=f"Measurement {i}")
+        schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
 
         schedule.add(IdlePulse(duration=4e-9), label=f"end {i}")
 
@@ -1464,7 +1363,7 @@ def f_state_cavity(
     e2f_amp: float | None = None,
     e2f_duration: float | None = None,
 ) -> Schedule:
-    e2f_amp, e2f_duration = _e2f_pulse(e2f_amp, e2f_duration)
+    e2f_amp, e2f_duration = _e2f_pulse(qubit, e2f_amp, e2f_duration)
     
     schedule = Schedule("Dressed f Cavity(TWPA)", repetitions)
     schedule.add_resource(ClockResource(name=clock, freq=frequencies.flat[0]))
@@ -1543,9 +1442,8 @@ def f_state_t1(
     e2f_amp: float | None = None,
     e2f_duration: float | None = None,
 ) -> Schedule:
-    e2f_amp, e2f_duration = _e2f_pulse(e2f_amp, e2f_duration)
+    e2f_amp, e2f_duration = _e2f_pulse(qubit, e2f_amp, e2f_duration, needed=bool(np.any(np.asarray(case) == 2)))
     
-    readout_duration = qubit.measure.pulse_duration()
     qubit = qubit.name
     
     # ensure times is an iterable when passing floats.
@@ -1591,15 +1489,8 @@ def f_state_t1(
             )
             schedule.add(X(qubit))
 
-        measure_with_twpa(
-            schedule,
-            qubit,
-            readout_duration=readout_duration,
-            acq_index=i,
-            acq_protocol=acq_protocol,
-            label=f"Measurement {i}",
-            marker_label=f"TWPA_mark {i})",
-        )
+        ro_pulse = schedule.add(Measure(qubit, acq_index=i, acq_protocol=acq_protocol), label=f"Measurement {i}")
+        schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
 
         schedule.add(IdlePulse(duration=4e-9), label=f"end {i}")
     return schedule
@@ -1612,7 +1503,8 @@ def multiplex_IQ(
     e2f_amp: float | None = None,
     e2f_duration: float | None = None,
 ) -> Schedule:
-    e2f_amp, e2f_duration = _e2f_pulse(e2f_amp, e2f_duration)
+    prepared_states = list(prepared_states)
+    e2f_amp, e2f_duration = _e2f_pulse(qubit, e2f_amp, e2f_duration, needed=2 in prepared_states)
 
     readout_duration = qubit.measure.pulse_duration()
     acquisition_delay = qubit.measure.acq_delay()
@@ -1699,7 +1591,8 @@ def RO_raw_trace(
     e2f_amp: float | None = None,
     e2f_duration: float | None = None,
 ) -> Schedule:
-    e2f_amp, e2f_duration = _e2f_pulse(e2f_amp, e2f_duration)
+    prepared_states = list(prepared_states)
+    e2f_amp, e2f_duration = _e2f_pulse(qubit, e2f_amp, e2f_duration, needed=2 in prepared_states)
 
     readout_duration = qubit.measure.pulse_duration()
     acquisition_delay = qubit.measure.acq_delay()
@@ -1788,9 +1681,8 @@ def rabi_population(
     e2f_amp: float | None = None,
     e2f_duration: float | None = None,
 ) -> Schedule:
-    e2f_amp, e2f_duration = _e2f_pulse(e2f_amp, e2f_duration)
+    e2f_amp, e2f_duration = _e2f_pulse(qubit, e2f_amp, e2f_duration)
 
-    readout_duration = qubit.measure.pulse_duration()
     qubit = qubit.name
     
     schedule = Schedule(f"Rabi Population Measurement(TWPA)", repetitions)
@@ -1810,15 +1702,6 @@ def rabi_population(
                 ),
                 label=f"Theta Pulse {i}",
             )
-            # square_pulse = schedule.add(
-            #     SquarePulse(
-            #         duration=E2F_DURATION,
-            #         amp=E2F_G_AMP * angle/180,
-            #         port=f"{qubit}:fs",
-            #         clock=f"{qubit}.12",
-            #     ),
-            #     label=f"Spuare_pulse {i}",
-            # )
             schedule.add(X(qubit))
 
         elif case == 2:
@@ -1834,28 +1717,13 @@ def rabi_population(
                 ),
                 label=f"Theta Pulse {i}",
             )
-            # square_pulse = schedule.add(
-            #     SquarePulse(
-            #         duration=E2F_DURATION,
-            #         amp=E2F_G_AMP * angle/180,
-            #         port=f"{qubit}:fs",
-            #         clock=f"{qubit}.12",
-            #     ),
-            #     label=f"Spuare_pulse {i}",
-            # )
             schedule.add(X(qubit))
             
         else:
             raise ValueError(f"Sequence case ({case}) must be either 1 or 2.")
             
-        measure_with_twpa(
-            schedule,
-            qubit,
-            readout_duration=readout_duration,
-            acq_index=i,
-            label=f"Measurement {i}",
-            marker_label=f"TWPA_mark {i})",
-        )
+        ro_pulse = schedule.add(Measure(qubit, acq_index=i), label=f"Measurement {i}")
+        schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
 
         schedule.add(IdlePulse(duration=4e-9), label=f"end {i}")
         
@@ -1881,7 +1749,6 @@ def SNAIL_swap_sched(
         qubits = [q for q in qubit_specifier]
 
     qubit_names = [qubit.name for qubit in qubits]
-    readout_duration = max_readout_duration(qubits)
 
     qubit_e_names = [qubit.name for qubit in qubit_e]
 
@@ -1907,15 +1774,8 @@ def SNAIL_swap_sched(
         
         schedule.add(IdlePulse(duration=100e-9))
         
-        measure_with_twpa(
-            schedule,
-            *qubit_names,
-            readout_duration=readout_duration,
-            acq_index=i,
-            acq_protocol=acq_protocol,
-            label=f"Measurement {i}",
-            marker_label=f"TWPA_mark {i})",
-        )
+        ro_pulse = schedule.add(Measure(*qubit_names, acq_index=i, acq_protocol=acq_protocol), label=f"Measurement {i}")
+        schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
 
         schedule.add(IdlePulse(duration=4e-9), label=f"end {i}")
         
@@ -1958,7 +1818,6 @@ def SNAIL_spec_sched(
     repetitions: int = 1,
 ) -> Schedule:
 
-    readout_duration = qubit.measure.pulse_duration()
     qubit = qubit.name
 
     schedule = Schedule("signal generator spectroscopy (TWPA)", repetitions)
@@ -1974,14 +1833,8 @@ def SNAIL_spec_sched(
                 port="snail:switch",
             ),)
         
-        measure_with_twpa(
-            schedule,
-            qubit,
-            readout_duration=readout_duration,
-            acq_index=i,
-            label=f"Measurement {i}",
-            marker_label=f"TWPA_mark {i})",
-        )
+        ro_pulse = schedule.add(Measure(qubit, acq_index=i), label=f"Measurement {i}")
+        schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
 
         schedule.add(IdlePulse(duration=4e-9), label=f"end {i}")
 
@@ -2094,7 +1947,6 @@ def pump_t1_sched(
         qubits = [q for q in qubit_specifier]
 
     qubit_names = [qubit.name for qubit in qubits]
-    readout_duration = max_readout_duration(qubits)
 
     qubit_e_names = [qubit.name for qubit in qubit_e]
     
@@ -2117,15 +1969,8 @@ def pump_t1_sched(
         
         schedule.add(IdlePulse(duration=38e-9))
         
-        measure_with_twpa(
-            schedule,
-            *qubit_names,
-            readout_duration=readout_duration,
-            acq_index=i,
-            acq_protocol=acq_protocol,
-            label=f"Measurement {i}",
-            marker_label=f"TWPA_mark {i})",
-        )
+        ro_pulse = schedule.add(Measure(*qubit_names, acq_index=i, acq_protocol=acq_protocol), label=f"Measurement {i}")
+        schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
 
         schedule.add(IdlePulse(duration=4e-9), label=f"end {i}")
 
@@ -2149,7 +1994,6 @@ def pump_ramsey_sched(
         qubits = [q for q in qubit_specifier]
 
     qubit_names = [qubit.name for qubit in qubits]
-    readout_duration = max_readout_duration(qubits)
 
     qubit_e_names = [qubit.name for qubit in qubit_e]
     
@@ -2179,15 +2023,8 @@ def pump_ramsey_sched(
                 Rxy(theta=90, phi=recovery_phase, qubit=qubit_e), ref_op=reset, ref_pt="end", rel_time=tau
             )
 
-        measure_with_twpa(
-            schedule,
-            *qubit_names,
-            readout_duration=readout_duration,
-            acq_index=i,
-            acq_protocol=acq_protocol,
-            label=f"Measurement {i}",
-            marker_label=f"TWPA_mark {i})",
-        )
+        ro_pulse = schedule.add(Measure(*qubit_names, acq_index=i, acq_protocol=acq_protocol), label=f"Measurement {i}")
+        schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
 
         schedule.add(IdlePulse(duration=4e-9), label=f"end {i}")
 
@@ -2211,7 +2048,6 @@ def pump_t1_and_t2_sched(
         qubits = [q for q in qubit_specifier]
 
     qubit_names = [qubit.name for qubit in qubits]
-    readout_duration = max_readout_duration(qubits)
 
     qubit_e_names = [qubit.name for qubit in qubit_e]
     
@@ -2259,13 +2095,7 @@ def pump_t1_and_t2_sched(
 
             ro_pulse = schedule.add(Measure(qubit, acq_index=i, acq_protocol=acq_protocol), label=f"Measurement {i}")
 
-        add_twpa_marker(
-            schedule,
-            ro_pulse,
-            qubit_names[0] + ":switch",
-            readout_duration,
-            label=f"TWPA_mark {i})",
-        )
+        schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
 
         schedule.add(IdlePulse(duration=4e-9), label=f"end {i}")
 
@@ -2286,9 +2116,8 @@ def pump_RPM(
     e2f_amp: float | None = None,
     e2f_duration: float | None = None,
 ) -> Schedule:
-    e2f_amp, e2f_duration = _e2f_pulse(e2f_amp, e2f_duration)
+    e2f_amp, e2f_duration = _e2f_pulse(qubit, e2f_amp, e2f_duration)
 
-    readout_duration = qubit.measure.pulse_duration()
     qubit = qubit.name
 
     snail_drive.frequency(pump_frequency)
@@ -2338,14 +2167,8 @@ def pump_RPM(
         else:
             raise ValueError(f"Sequence case ({case}) must be either 1 or 2.")
             
-        measure_with_twpa(
-            schedule,
-            qubit,
-            readout_duration=readout_duration,
-            acq_index=i,
-            label=f"Measurement {i}",
-            marker_label=f"TWPA_mark {i})",
-        )
+        ro_pulse = schedule.add(Measure(qubit, acq_index=i), label=f"Measurement {i}")
+        schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
 
         schedule.add(IdlePulse(duration=4e-9), label=f"end {i}")
         
@@ -2364,7 +2187,6 @@ def cavity_charging(
     ] = "SSBIntegrationComplex",
 ) -> Schedule:
 
-    readout_duration = qubit.measure.pulse_duration()
     pi_duration = qubit.rxy.duration()
     qubit = qubit.name
     
@@ -2387,18 +2209,198 @@ def cavity_charging(
         schedule.add(X(qubit), ref_op=charging_pulse, ref_pt="start", rel_time=init_duration, label=f"pi {i}")
         # schedule.add(X(qubit), ref_op=charging_pulse, ref_pt="end", rel_time=200e-9, label=f"pi {i}")
 
-        measure_with_twpa(
-            schedule,
-            qubit,
-            readout_duration=readout_duration,
-            acq_index=i,
-            acq_protocol=acq_protocol,
+        ro_pulse = schedule.add(
+            Measure(qubit, acq_index=i, acq_protocol=acq_protocol),
             ref_pt="end",
             rel_time=5e-6,
             label=f"Measurement {i}",
-            marker_label=f"TWPA_mark {i})",
         )
+        schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
 
         schedule.add(IdlePulse(duration=4e-9), label=f"end {i}")
-        
+
     return schedule
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# iSWAP / bSWAP with the pump gated by an external DG645 (the snail:switch marker only triggers it)
+# ---------------------------------------------------------------------------------------------------------------------
+def SNAIL_swap_dg645_sched(
+    pump_duration: float,
+    qubit_specifier: BasicTransmonElement | Iterable[BasicTransmonElement],
+    qubit_e: BasicTransmonElement | Iterable[BasicTransmonElement],
+    swap_type: Literal["iSWAP", "bSWAP"] = "iSWAP",
+    dg_latency: float | None = None,
+    pre_pump_buffer: float = 16e-9,
+    post_pump_wait: float = 16e-9,
+    acq_protocol: Literal[
+        "SSBIntegrationComplex", "ThresholdedAcquisition", "NumericalSeparatedWeightedIntegration"
+    ] = "ThresholdedAcquisition",
+    repetitions: int = 1,
+) -> Schedule:
+    """iSWAP/bSWAP shot with the pump gated by an external DG645, not by the Qblox marker length.
+
+    The DG645 sets the pump length (program it before the run, e.g. as the meas_ctrl settable); ``pump_duration`` is
+    that length (one pulse or the whole train). The ``snail:switch`` marker is the trigger (rising edge) and is given
+    the same length, so the timing table carries the gate: it starts ``dg_latency`` (trigger edge -> pump on the chip,
+    on the 4 ns grid; pad the DG645 start delay to make it exact) before the pump should start. The pump therefore
+    starts exactly ``pre_pump_buffer`` after the preparation gates end, whatever the latency, and Measure starts
+    ``post_pump_wait`` after the pump ends. ``dg_latency`` must not exceed the duration of the preparation plus the
+    buffer (the marker may overlap the preparation; with swap_type 'bSWAP' there is no preparation, so an idle after
+    Reset anchors the gate). ``dg_latency`` defaults to :func:`qqea.schedules.settings.pump_latency` at call time
+    (the DG645 latency of ``settings.ISWAP_DG645`` when that is set).
+    One acquisition per qubit (acq_index 0): use a non-batched ScheduleGettable.
+    """
+    if dg_latency is None:
+        dg_latency = settings.pump_latency()
+    qubits = [qubit_specifier] if hasattr(qubit_specifier, "name") else list(qubit_specifier)
+    qubit_names = [qubit.name for qubit in qubits]
+    qubit_e = [qubit_e] if hasattr(qubit_e, "name") else list(qubit_e)
+    pump_duration = float(pump_duration)
+
+    schedule = Schedule("SNAIL swap (DG645 gated)", repetitions)
+    reset = schedule.add(Reset(*qubit_names), label="Reset")
+    last = schedule.add(IdlePulse(duration=max(4e-9, dg_latency - pre_pump_buffer + 4e-9)), ref_op=reset, ref_pt="end")
+    if swap_type == "iSWAP":
+        for qe in qubit_e:
+            last = schedule.add(X(qe.name), ref_op=last, ref_pt="end")
+    gate = schedule.add(IdlePulse(duration=max(pump_duration, 4e-9)), ref_op=last, ref_pt="end",
+                        rel_time=pre_pump_buffer, label="pump on chip")
+    if pump_duration > 0:
+        schedule.add(MarkerPulse(duration=pump_duration, port="snail:switch"), ref_op=gate, ref_pt="start",
+                     rel_time=-dg_latency, label="DG645 trigger")
+    ro_pulse = schedule.add(Measure(*qubit_names, acq_index=0, acq_protocol=acq_protocol), ref_op=gate, ref_pt="end",
+                            rel_time=post_pump_wait, label="Measurement")
+    schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
+    schedule.add(IdlePulse(duration=4e-9), label="end")
+    return schedule
+
+
+def SNAIL_swap_dg645_timing_sched(
+    probe_time: float,
+    qubit_specifier: BasicTransmonElement | Iterable[BasicTransmonElement],
+    qubit_e: BasicTransmonElement | Iterable[BasicTransmonElement],
+    trigger_lead: float = 600e-9,
+    readout_delay: float = 1.6e-6,
+    trigger_duration: float = 100e-9,
+    acq_protocol: Literal[
+        "SSBIntegrationComplex", "ThresholdedAcquisition", "NumericalSeparatedWeightedIntegration"
+    ] = "ThresholdedAcquisition",
+    repetitions: int = 1,
+) -> Schedule:
+    """Locate the DG645-gated pump window in the Qblox timeline.
+
+    The ``snail:switch`` trigger fires ``trigger_lead`` after Reset; X(qubit_e) is centred at ``probe_time`` relative
+    to the trigger rising edge (negative = before the trigger); Measure starts ``readout_delay`` after the trigger
+    edge. With a fixed DG645 pump window [t_on, t_off] the excitation swaps only for the part of the window after the
+    X pulse, so the swapped population vs ``probe_time`` is flat before t_on, follows the swap curve backwards inside
+    the window and drops to zero at t_off. Requires trigger_lead >= -min(probe_time) + X duration / 2 and
+    readout_delay > max(probe_time) + X duration / 2. Non-batched (acq_index 0).
+    """
+    qubits = [qubit_specifier] if hasattr(qubit_specifier, "name") else list(qubit_specifier)
+    qubit_names = [qubit.name for qubit in qubits]
+    qubit_e = [qubit_e] if hasattr(qubit_e, "name") else list(qubit_e)
+    probe_time = float(probe_time)
+
+    schedule = Schedule("SNAIL swap DG645 timing", repetitions)
+    reset = schedule.add(Reset(*qubit_names), label="Reset")
+    trig = schedule.add(MarkerPulse(duration=trigger_duration, port="snail:switch"), ref_op=reset, ref_pt="end",
+                        rel_time=trigger_lead, label="DG645 trigger")
+    for qe in qubit_e:
+        schedule.add(X(qe.name), ref_op=trig, ref_pt="start", rel_time=probe_time - qe.rxy.duration() / 2)
+    ro_pulse = schedule.add(Measure(*qubit_names, acq_index=0, acq_protocol=acq_protocol), ref_op=trig, ref_pt="start",
+                            rel_time=readout_delay, label="Measurement")
+    schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
+    schedule.add(IdlePulse(duration=4e-9), label="end")
+    return schedule
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Multi-qubit active reset test (qqea.schedules.active_reset.add_active_reset, the "quantify" engine). Feedback
+# schedules must be run with run_schedule_direct: without ic.stop() before and after, and the feedback sequencers
+# cleaned up, the next schedule on another readout port can hang ("Sequencer 0 did not stop").
+# ---------------------------------------------------------------------------------------------------------------------
+def active_reset_test_sched(
+    qubits: Iterable[BasicTransmonElement],
+    prepared_states: Iterable[Iterable[int]],
+    rounds: int = 3,
+    wait: float | dict[str, float] = 2e-6,
+    settle: float = 1e-6,
+    final_delay: float = 1e-6,
+    repetitions: int = 1,
+) -> Schedule:
+    """Test the multi-qubit active reset on prepared computational basis states.
+
+    For each entry of ``prepared_states`` (a tuple with 0/1 per qubit, in the order of ``qubits``): passive ``Reset``,
+    ``X`` on the qubits prepared in 1, ``rounds`` of :func:`qqea.schedules.active_reset.add_active_reset`,
+    ``final_delay``, then a thresholded readout of all qubits (``BinMode.AVERAGE``, acq_index = state index, each
+    qubit's own acq_channel), staggered by ``settings.READOUT_TRIGGER_STAGGER`` per qubit so their feedback triggers do
+    not collide. The final reads give P(read 1) per qubit after the reset; the reset-round reads land on
+    ``RESET_ACQ_CHANNEL_OFFSET + acq_channel`` with acq_index ``state_index * rounds + round``.
+    Run it with :func:`run_schedule_direct`. A ``final_delay`` of several resonator decay times keeps the last reset
+    readout's resonator field from biasing the final readout.
+    """
+    qubits = list(qubits)
+    names = [qubit.name for qubit in qubits]
+    stagger = settings.READOUT_TRIGGER_STAGGER
+    schedule = Schedule(f"Active reset test {names} x{rounds}", repetitions)
+    for i, state in enumerate(prepared_states):
+        reset = schedule.add(Reset(*names), label=f"Reset {i}")
+        for qubit, s in zip(qubits, state):
+            if s:
+                schedule.add(X(qubit.name), ref_op=reset, ref_pt="end", label=f"prep {i} {qubit.name}")
+        prep_end = schedule.add(IdlePulse(duration=max(q.rxy.duration() for q in qubits) + 4e-9), ref_op=reset,
+                                ref_pt="end", label=f"prep end {i}")
+        last = add_active_reset(schedule, qubits, rounds=rounds, wait=wait, settle=settle,
+                                acq_index_offset=i * rounds, ref_op=prep_end, label=f"AR{i}")
+        first = None
+        for j, qubit in enumerate(qubits):
+            if first is None:
+                kwargs = dict(ref_op=last, ref_pt="end", rel_time=final_delay)
+            else:
+                kwargs = dict(ref_op=first, ref_pt="start", rel_time=j * stagger)
+            op = schedule.add(
+                Measure(qubit.name, acq_protocol="ThresholdedAcquisition", acq_channel=qubit.measure.acq_channel(),
+                        acq_index=i, bin_mode=BinMode.AVERAGE),
+                label=f"final {i} {qubit.name}", **kwargs,
+            )
+            first = first or op
+        schedule.add(IdlePulse(duration=4e-9), ref_op=op, ref_pt="end", label=f"end {i}")
+    return schedule
+
+
+def run_schedule_direct(
+    schedule: Schedule,
+    quantum_device: QuantumDevice,
+    instrument_coordinator: InstrumentCoordinator,
+    cluster: Instrument | None = None,
+    timeout: float = 60,
+):
+    """Compile and run ``schedule`` on the instrument coordinator directly and return the acquisitions.
+
+    Calls ``instrument_coordinator.stop()`` before and after the run (without it a following schedule on another
+    readout port hangs after feedback schedules) and, if ``cluster`` is given, stops any sequencer still running and
+    switches the thresholded-acquisition triggers off (public QCoDeS parameters only).
+    """
+    compiled = SerialCompiler(name="compiler").compile(
+        schedule=schedule, config=quantum_device.generate_compilation_config()
+    )
+    try:
+        instrument_coordinator.stop()
+        instrument_coordinator.prepare(compiled)
+        instrument_coordinator.start()
+        instrument_coordinator.wait_done(timeout_sec=timeout)
+        return instrument_coordinator.retrieve_acquisition()
+    finally:
+        try:
+            instrument_coordinator.stop()
+        finally:
+            if cluster is not None:
+                for module in cluster.modules:
+                    if not module.present():
+                        continue
+                    for seq in module.sequencers:
+                        if str(getattr(seq.get_sequencer_status(), "state", "")).upper().endswith("RUNNING"):
+                            seq.stop_sequencer()
+                        if "thresholded_acq_trigger_en" in seq.parameters and seq.thresholded_acq_trigger_en():
+                            seq.thresholded_acq_trigger_en(False)

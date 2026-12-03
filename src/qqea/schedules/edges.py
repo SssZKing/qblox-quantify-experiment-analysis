@@ -1,6 +1,6 @@
 """The iSWAP edge: device parameters and compilation of the ``iSWAP`` gate.
 
-Moved here from the SNL315 notebook so that iSWAP schedules compile from the
+Moved here from the lab notebook so that iSWAP schedules compile from the
 package alone. The gate itself (``iSWAP(qC, qT)``) lives in
 ``qqea.schedules.two_qubit``; this edge tells the compiler to play it as a
 marker on ``snail:switch`` that gates the pump generator.

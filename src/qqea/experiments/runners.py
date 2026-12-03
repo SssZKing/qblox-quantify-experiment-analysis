@@ -2,9 +2,11 @@
 coordinator directly, returning the raw ``retrieve_acquisition()`` data.
 
 These bypass ``meas_ctrl``/``ScheduleGettable`` because the fits need the raw
-complex acquisitions (``BinMode.APPEND``, Trace). Readouts go through
-:func:`qqea.schedules.twpa.measure_with_twpa`, so each qubit's ``twpa_pump``
-setting decides whether the pump is gated on. They moved here from
+complex acquisitions (``BinMode.APPEND``, Trace). Readouts are plain ``Measure``
+operations: the TWPA pump marker comes from the compile pass of
+:func:`qqea.schedules.twpa.install_twpa_measure` (which follows each qubit's
+``twpa_pump`` setting). The instrument coordinator is stopped before every run (a
+run on another readout port can hang otherwise). They moved here from
 ``qqea.schedules.single_qubit``. The readout runs dropped their old ``_TWPA``
 suffix, with no aliases: ``readout_freq_optimization_TWPA`` is now
 ``readout_freq_optimization``, and likewise for amp, len and weight. Each runner is split into a ``*_schedule`` builder,
@@ -21,11 +23,9 @@ from typing import Union
 import numpy as np
 from quantify_scheduler.backends.graph_compilation import SerialCompiler
 from quantify_scheduler.enums import BinMode
-from quantify_scheduler.operations.gate_library import Reset, Rxy, X
+from quantify_scheduler.operations.gate_library import Measure, Reset, Rxy, X
 from quantify_scheduler.operations.pulse_library import IdlePulse, SetClockFrequency
 from quantify_scheduler.schedules.schedule import Schedule
-
-from qqea.schedules.twpa import measure_with_twpa
 
 __all__ = [
     "readout_freq_optimization_schedule",
@@ -52,34 +52,30 @@ def _as_1d(values) -> np.ndarray:
 
 
 def run_compiled(schedule, quantum_device, instrument_coordinator, timeout_sec):
-    """Compile ``schedule`` for ``quantum_device``, run it and return the acquisitions."""
+    """Compile ``schedule`` for ``quantum_device``, run it and return the acquisitions.
+
+    ``instrument_coordinator.stop()`` comes first: without it a run on another readout port can hang.
+    """
     compiler = SerialCompiler(name="compiler")
     compiled_schedule = compiler.compile(
         schedule=schedule, config=quantum_device.generate_compilation_config()
     )
+    instrument_coordinator.stop()
     instrument_coordinator.prepare(compiled_schedule)
     instrument_coordinator.start()
     instrument_coordinator.wait_done(timeout_sec=timeout_sec)
     return instrument_coordinator.retrieve_acquisition()
 
 
-def _add_ge_pair(schedule, qubit_name, acq_index, readout_duration, **measure_kwargs):
-    """Measure the qubit in |g> (acq_index) and then in |e> (acq_index + 1),
-    with the TWPA pump gated on if the qubit's ``twpa_pump`` setting allows."""
+def _add_ge_pair(schedule, qubit_name, acq_index, **measure_kwargs):
+    """Measure the qubit in |g> (acq_index) and then in |e> (acq_index + 1)."""
     for excited in (False, True):
         schedule.add(Reset(qubit_name))
         if excited:
             schedule.add(X(qubit=qubit_name))
-        measure_with_twpa(
-            schedule,
-            qubit_name,
-            readout_duration=readout_duration,
-            marker_label=f"TWPA_mark {acq_index + excited}",
-            acq_index=acq_index + excited,
-            acq_protocol="SSBIntegrationComplex",
-            bin_mode=BinMode.APPEND,
-            **measure_kwargs,
-        )
+        ro_pulse = schedule.add(Measure(qubit_name, **measure_kwargs, acq_index=acq_index + excited,
+                                        acq_protocol="SSBIntegrationComplex", bin_mode=BinMode.APPEND))
+        schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
 
 
 # ----------------------------------------------------------------------------
@@ -87,23 +83,21 @@ def _add_ge_pair(schedule, qubit_name, acq_index, readout_duration, **measure_kw
 # ----------------------------------------------------------------------------
 def readout_freq_optimization_schedule(qubit, frequencies, repetitions=1) -> Schedule:
     """|g>/|e> readout pairs, one per readout frequency (acq_index 2i and 2i+1)."""
-    readout_duration = qubit.measure.pulse_duration()
     name = qubit.name
     schedule = Schedule("Readout frequency optimization", repetitions)
     for i, freq in enumerate(_as_1d(frequencies)):
         schedule.add(SetClockFrequency(clock=f"{name}.ro", clock_freq_new=freq))
-        _add_ge_pair(schedule, name, 2 * i, readout_duration)
+        _add_ge_pair(schedule, name, 2 * i)
     schedule.add(IdlePulse(duration=4e-9), label="end")
     return schedule
 
 
 def readout_amp_optimization_schedule(qubit, amps, repetitions=1) -> Schedule:
     """|g>/|e> readout pairs, one per readout pulse amplitude."""
-    readout_duration = qubit.measure.pulse_duration()
     name = qubit.name
     schedule = Schedule("Readout amplitude optimization", repetitions)
     for i, amp in enumerate(_as_1d(amps)):
-        _add_ge_pair(schedule, name, 2 * i, readout_duration, pulse_amp=amp)
+        _add_ge_pair(schedule, name, 2 * i, pulse_amp=amp)
     schedule.add(IdlePulse(duration=4e-9), label="end")
     return schedule
 
@@ -113,10 +107,7 @@ def readout_len_optimization_schedule(qubit, lens, repetitions=1) -> Schedule:
     name = qubit.name
     schedule = Schedule("Readout length optimization", repetitions)
     for i, length in enumerate(_as_1d(lens)):
-        _add_ge_pair(
-            schedule, name, 2 * i, length,
-            pulse_duration=length, integration_time=length,
-        )
+        _add_ge_pair(schedule, name, 2 * i, pulse_duration=length, integration_time=length)
     schedule.add(IdlePulse(duration=4e-9), label="end")
     return schedule
 
@@ -128,10 +119,8 @@ def readout_weight_optimization_schedule(qubit, excited, repetitions=1) -> Sched
     schedule.add(Reset(name))
     if excited:
         schedule.add(X(qubit=name))
-    measure_with_twpa(
-        schedule, name, readout_duration=qubit.measure.pulse_duration(),
-        acq_channel=0, acq_protocol="Trace", bin_mode=BinMode.AVERAGE,
-    )
+    ro_pulse = schedule.add(Measure(name, acq_channel=0, acq_protocol="Trace", bin_mode=BinMode.AVERAGE))
+    schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
     schedule.add(IdlePulse(duration=4e-9), label="end")
     return schedule
 
@@ -146,7 +135,6 @@ _DRAG_PAIRS = (
 
 def drag_calibration_schedule(qubit, motzoi_list, repetitions=1) -> Schedule:
     """For each motzoi, the two DRAG-sensitive AllXY elements (acq_index 2i and 2i+1)."""
-    readout_duration = qubit.measure.pulse_duration()
     name = qubit.name
     schedule = Schedule("DRAG calibration", repetitions)
     for i, m in enumerate(_as_1d(motzoi_list)):
@@ -154,8 +142,8 @@ def drag_calibration_schedule(qubit, motzoi_list, repetitions=1) -> Schedule:
             schedule.add(Reset(name))
             schedule.add(Rxy(qubit=name, theta=th0, phi=phi0, motzoi=m))
             schedule.add(Rxy(qubit=name, theta=th1, phi=phi1, motzoi=m))
-            measure_with_twpa(schedule, name, readout_duration=readout_duration,
-                              marker_label=f"TWPA_mark {2 * i + k}", acq_index=2 * i + k)
+            ro_pulse = schedule.add(Measure(name, acq_index=2 * i + k))
+            schedule.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: compile pass
     schedule.add(IdlePulse(duration=4e-9), label="end")
     return schedule
 

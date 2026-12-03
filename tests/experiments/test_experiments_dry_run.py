@@ -22,7 +22,7 @@ from quantify_scheduler.instrument_coordinator.components.qblox import ClusterCo
 from qqea.experiments import dry_run  # noqa: E402
 from qqea.experiments.calibration_nodes import CalibrationNodes  # noqa: E402
 
-# The SNL315 layout (slots 2 and 4 QCM-RF, slot 7 QRM-RF), one qubit.
+# A lab cluster layout (slots 2 and 4 QCM-RF, slot 7 QRM-RF), one qubit.
 HARDWARE_CFG = {
     "config_type": "quantify_scheduler.backends.qblox_backend.QbloxHardwareCompilationConfig",
     "hardware_description": {

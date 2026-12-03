@@ -267,10 +267,9 @@ def iswap_exchange_pair_fit(t, y_donor, y_acceptor, t1_guess=None, tphi_guess=No
     {"e0_d": 0.03, "e0_a": 0.03} for the calibrated ground-state errors; the rest stay free.
 
     `delta` (rad/s) fixes the detuning instead of fitting it, e.g. delta=0 when the pump
-    sits on the chevron resonance. A swap trace hardly constrains delta: on the 2026-10-03
-    sweeps the free fit returned 0 - 400 kHz between repetitions at one power (chevrons:
-    resonance known to +-20 kHz) with chi2 within 1 % of delta = 0, and the scatter went
-    into Tphi (bumps at 13 and 18 dBm). None (default) fits it from two starts.
+    sits on the chevron resonance. A swap trace hardly constrains delta: between repetitions
+    the free fit can scatter far more than a chevron pins the resonance, at almost the same
+    chi2 as delta = 0, and that scatter goes into Tphi. None (default) fits it from two starts.
 
     Returns (lmfit MinimizerResult, summary dict) with t1, tphi, iswap_time
     (resonant), delta (rad/s), their standard errors, the readout errors, redchi and
@@ -439,7 +438,7 @@ def iswap_exchange_screen(t, donor, acceptor, prep_min=0.5, acceptor_max=0.3, co
     `donor`, `acceptor` have shape (repetition, power, duration), `t` (power, duration).
     A trace passes when
       * the preparation worked: donor(t=0) > prep_min and acceptor(t=0) < acceptor_max
-        (100 shots: a good start reads 0.75 - 0.9 and 0 - 0.05);
+        (choose the limits from the readout errors and the shot noise of the t = 0 point);
       * it swaps: donor - acceptor correlates with the median of all repetitions at that
         power by more than corr_min, over the durations where the median still oscillates
         (smoothed |median| > env_min). The median is not pulled by a few failed runs.
@@ -473,7 +472,7 @@ def iswap_exchange_sweep_fit(t, donor, acceptor, ok, iswap_time_guess, workers=8
     """`iswap_exchange_pair_fit` on every trace with ok = True, in parallel processes.
 
     The swap frequency is seeded with `iswap_time_guess` (one per power, e.g. the chevron
-    t_swap): at high power the swap dies within ~5 % of the window, where the FFT guess
+    t_swap): at high power the swap can die within a small part of the window, where the FFT guess
     from the trace itself is least reliable. `readout` fixes readout errors: {name: array (repetition,)} with a
     value per repetition (e.g. from the readout calibration before it) for any of e0_d, e1_d,
     e0_a, e1_a. `delta` is passed to `iswap_exchange_pair_fit` (None: fitted; a number: fixed,

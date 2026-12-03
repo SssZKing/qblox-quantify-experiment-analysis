@@ -66,9 +66,9 @@ def gst_ds_datasets_homogeneity(ds_list):
     converted into apparent depolarization: the fit reports a lower fidelity with the loss
     showing up in the non-unitary column, indistinguishable from real decoherence.
 
-    Measured on the five 20260909/10 runs: ratio 2.76, with the pairwise total-variation
-    distance growing monotonically with time separation (0.016 adjacent, 0.024 across
-    4.4 hours, against a 0.011 shot-noise floor) -- i.e. genuine drift, not scatter.
+    To tell drift from scatter, compare the pairwise total-variation distance between runs
+    with their time separation: genuine drift makes it grow with the separation, well above
+    the shot-noise floor.
     """
     C = np.stack([_gst_ds_counts(d) for d in ds_list])       # (n_runs, n_circuits, 4)
     N = C.sum(axis=2)

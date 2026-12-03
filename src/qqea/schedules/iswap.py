@@ -1,4 +1,10 @@
-"""iSWAP characterisation schedules: pulsed pump, pump-probe, phase tracking and RPE."""
+"""iSWAP characterisation schedules: pulsed pump, pump-probe, phase tracking and RPE.
+
+The iSWAP placement knobs (``ISWAP_LEAD``, ``iSWAP_DELAY``, ``ISWAP_SETTLE``) are read from
+:mod:`qqea.schedules.settings` at call time. Each readout is a plain ``Measure`` followed by a
+4 ns idle; the TWPA pump marker is added at compile time by the pass of
+:func:`qqea.schedules.twpa.install_twpa_measure`.
+"""
 
 from __future__ import annotations
 
@@ -11,6 +17,7 @@ from quantify_scheduler.backends.qblox.constants import MIN_TIME_BETWEEN_OPERATI
 from quantify_scheduler.operations import (
     IdlePulse,
     MarkerPulse,
+    Measure,
     Reset,
     ResetClockPhase,
     Rxy,
@@ -18,7 +25,7 @@ from quantify_scheduler.operations import (
     ShiftClockPhase,
 )
 
-from qqea.schedules import gates as _gates
+from qqea.schedules import settings
 from qqea.schedules.clifford.clifford_group import (
     common_cliffords,
 )
@@ -29,7 +36,6 @@ from qqea.schedules.phase import (
     _iswap_rz_corrections,
     compute_iswap_t1,
 )
-from qqea.schedules.twpa import max_readout_duration, measure_with_twpa
 
 if TYPE_CHECKING:
     from quantify_scheduler.device_under_test.transmon_element import (
@@ -51,10 +57,10 @@ def iswap_pulsed_pump_schedule(
     Pulsed pump iSWAP repetitive schedule.
 
     ``iswap_spacing`` (seconds, default 0) inserts an idle between consecutive
-    iSWAPs. With 0 the iSWAPs run back to back (26 ns RF gap), a context in
-    which a pump pulse changes the next iSWAP (2026-10-02: ~28 deg of sum phase
-    per pair, fading with ~10 ns and ~80 ns time constants), so the duration
-    calibrated here may differ from the one isolated iSWAPs need.
+    iSWAPs. With 0 the iSWAPs run back to back (ISWAP_LEAD RF gap), a context in
+    which a pump pulse changes the sum phase of the next iSWAP (an effect that
+    fades as the gap between pump pulses grows), so the duration calibrated
+    here may differ from the one isolated iSWAPs need.
     """
     # ---- Error handling and argument parsing ----#
     lengths = np.asarray(lengths, dtype=int)
@@ -65,7 +71,6 @@ def iswap_pulsed_pump_schedule(
         qubits = [q for q in qubit_specifier]
 
     qubit_names = [qubit.name for qubit in qubits]
-    readout_duration = max_readout_duration(qubits)
 
     n = len(qubit_names)
     if n not in (1, 2):
@@ -93,13 +98,8 @@ def iswap_pulsed_pump_schedule(
 
         # TODO: project before measuring if desired_net_clifford_index is not
         # common_cliffords["I"]
-        measure_with_twpa(
-            sched,
-            *qubit_names,
-            readout_duration=readout_duration,
-            acq_index=acq_idx,
-            acq_protocol=acq_protocol,
-        )
+        ro_pulse = sched.add(Measure(*qubit_names, acq_index=acq_idx, acq_protocol=acq_protocol))
+        sched.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: twpa_marker pass
 
     sched.add(IdlePulse(duration=4e-9))
     return sched
@@ -129,7 +129,7 @@ def iswap_tail_1q_schedule(
 
     ``gap`` (seconds, 4 ns grid) is added on top of the default 16 ns buffer
     between the iSWAP block's RF-off and the X180 pulses. ``pump=False`` replaces
-    every iSWAP block with an idle of ``reference_duration`` (26 ns lead + pulse
+    every iSWAP block with an idle of ``reference_duration`` (ISWAP_LEAD + pulse
     duration), giving the same timing without any pump: the 1Q error floor.
     """
     lengths = np.asarray(lengths, dtype=int)
@@ -138,8 +138,7 @@ def iswap_tail_1q_schedule(
     if len(qubit_names) != 2:
         raise ValueError("iswap_tail_1q_schedule requires two qubits.")
     if not pump and reference_duration is None:
-        raise ValueError("pump=False needs reference_duration (26 ns + iSWAP pulse duration).")
-    readout_duration = max_readout_duration(qubits)
+        raise ValueError("pump=False needs reference_duration (ISWAP_LEAD + iSWAP pulse duration).")
     operation_buffer_time = MIN_TIME_BETWEEN_OPERATIONS * 4e-9
 
     sched = Schedule("iSWAP tail on 1Q gates", repetitions=repetitions)
@@ -155,13 +154,8 @@ def iswap_tail_1q_schedule(
             if gap > 0:
                 sched.add(IdlePulse(duration=gap))
             sched.add(index_to_operation(qubit_names, operation_buffer_time, clifford_gate_idx=75))
-        measure_with_twpa(
-            sched,
-            *qubit_names,
-            readout_duration=readout_duration,
-            acq_index=acq_idx,
-            acq_protocol=acq_protocol,
-        )
+        ro_pulse = sched.add(Measure(*qubit_names, acq_index=acq_idx, acq_protocol=acq_protocol))
+        sched.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: twpa_marker pass
     sched.add(IdlePulse(duration=4e-9))
     return sched
 
@@ -192,7 +186,7 @@ def pump_probe_ramsey_schedule(
     difference on - off over ``2 pi window`` is the mean qubit frequency shift
     in ``[delay, delay + window]`` after the X90.
 
-    The pump pulse is placed like the iSWAP's own marker (RF lands 26 ns after
+    The pump pulse is placed like the iSWAP's own marker (RF lands ISWAP_LEAD after
     the reset's ResetClockPhase), and the delay counts from its RF-off.
     ``delays`` and ``window`` are in seconds on the 4 ns grid.
     """
@@ -207,30 +201,24 @@ def pump_probe_ramsey_schedule(
         if x < 0 or abs(round(x / 4e-9) * 4e-9 - x) > 1e-12:
             raise ValueError("delays, window and pump_duration must be >= 0 and on the 4 ns grid.")
     q = qubit_names[probe]
-    readout_duration = max_readout_duration(qubits)
     sched = Schedule("Pump-probe Ramsey on " + q, repetitions=repetitions)
     for acq_idx, delay in enumerate(delays):
         qubit_reset = sched.add(Reset(*qubit_names))
         for qubit_name in qubit_names:
             sched.add(ResetClockPhase(clock=f"{qubit_name}.01"), ref_op=qubit_reset, ref_pt="end")
         if pump:
-            sched.add(MarkerPulse(duration=pump_duration, port="snail:switch"), rel_time=26e-9 - _gates.iSWAP_DELAY)
-            sched.add(IdlePulse(duration=_gates.iSWAP_DELAY))
+            sched.add(MarkerPulse(duration=pump_duration, port="snail:switch"), rel_time=settings.ISWAP_LEAD - settings.pump_latency())
+            sched.add(IdlePulse(duration=settings.pump_latency()))
         else:
-            sched.add(IdlePulse(duration=26e-9 + pump_duration))
+            sched.add(IdlePulse(duration=settings.ISWAP_LEAD + pump_duration))
         if delay > 0:
             sched.add(IdlePulse(duration=delay))
         sched.add(Rxy(theta=90, phi=0, qubit=q))
         if window > 0:
             sched.add(IdlePulse(duration=window))
         sched.add(Rxy(theta=90, phi=0 if final_axis == "x" else 90, qubit=q))
-        measure_with_twpa(
-            sched,
-            *qubit_names,
-            readout_duration=readout_duration,
-            acq_index=acq_idx,
-            acq_protocol=acq_protocol,
-        )
+        ro_pulse = sched.add(Measure(*qubit_names, acq_index=acq_idx, acq_protocol=acq_protocol))
+        sched.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: twpa_marker pass
     sched.add(IdlePulse(duration=4e-9))
     return sched
 
@@ -257,13 +245,13 @@ def pump_probe_swap_schedule(
     the given duration (0 = none); measure both qubits. The pump frequency and
     power are the generator's own (set outside, e.g. as a meas_ctrl settable), so
     a frequency x duration grid gives a chevron with and without the pre-pulse.
-    Pump pulses are placed like the iSWAP's marker (RF lands 26 ns after the
+    Pump pulses are placed like the iSWAP's marker (RF lands ISWAP_LEAD after the
     previous operation). Times in seconds on the 4 ns grid.
 
     ``excite_before_pre=True`` applies the X180 before the pre-pulse instead of
     after the gap. With a pre-pulse of one iSWAP length the excitation then sits
     on the other qubit when the probe starts, and the gap can be as short as the
-    back-to-back iSWAP spacing (the probe's RF lands ``gap`` + 26 ns after the
+    back-to-back iSWAP spacing (the probe's RF lands ``gap`` + ISWAP_LEAD after the
     pre-pulse's RF-off), which probes the fast part of the tail.
     """
     durations = np.asarray(durations, dtype=float)
@@ -274,12 +262,11 @@ def pump_probe_swap_schedule(
     for x in list(durations) + [pre_duration, gap]:
         if x < 0 or abs(round(x / 4e-9) * 4e-9 - x) > 1e-12:
             raise ValueError("durations, pre_duration and gap must be >= 0 and on the 4 ns grid.")
-    readout_duration = max_readout_duration(qubits)
     sched = Schedule("Pump-probe swap", repetitions=repetitions)
 
     def _pump(duration):
-        sched.add(MarkerPulse(duration=duration, port="snail:switch"), rel_time=26e-9 - _gates.iSWAP_DELAY)
-        sched.add(IdlePulse(duration=_gates.iSWAP_DELAY))
+        sched.add(MarkerPulse(duration=duration, port="snail:switch"), rel_time=settings.ISWAP_LEAD - settings.pump_latency())
+        sched.add(IdlePulse(duration=settings.pump_latency()))
 
     for acq_idx, dur in enumerate(durations):
         qubit_reset = sched.add(Reset(*qubit_names))
@@ -291,20 +278,15 @@ def pump_probe_swap_schedule(
             if pre:
                 _pump(pre_duration)
             else:
-                sched.add(IdlePulse(duration=26e-9 + pre_duration))
+                sched.add(IdlePulse(duration=settings.ISWAP_LEAD + pre_duration))
         if gap > 0:
             sched.add(IdlePulse(duration=gap))
         if not excite_before_pre:
             sched.add(Rxy(theta=180, phi=0, qubit=qubit_names[excite]))
         if dur > 0:
             _pump(dur)
-        measure_with_twpa(
-            sched,
-            *qubit_names,
-            readout_duration=readout_duration,
-            acq_index=acq_idx,
-            acq_protocol=acq_protocol,
-        )
+        ro_pulse = sched.add(Measure(*qubit_names, acq_index=acq_idx, acq_protocol=acq_protocol))
+        sched.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: twpa_marker pass
     sched.add(IdlePulse(duration=4e-9))
     return sched
 
@@ -331,7 +313,6 @@ def iswap_virtual_z_schedule(
         qubits = [q for q in qubit_specifier]
 
     qubit_names = [qubit.name for qubit in qubits]
-    readout_duration = max_readout_duration(qubits)
 
     n = len(qubit_names)
     if n not in (1, 2):
@@ -368,13 +349,8 @@ def iswap_virtual_z_schedule(
 
         # sched.add(IdlePulse(duration=400e-9))
 
-        measure_with_twpa(
-            sched,
-            *qubit_names,
-            readout_duration=readout_duration,
-            acq_index=acq_idx,
-            acq_protocol=acq_protocol,
-        )
+        ro_pulse = sched.add(Measure(*qubit_names, acq_index=acq_idx, acq_protocol=acq_protocol))
+        sched.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: twpa_marker pass
 
     sched.add(IdlePulse(duration=4e-9))
     return sched
@@ -408,7 +384,7 @@ def iswap_RPE_f(
     and the ``Rz`` actually inserted is the delta ``c_q' - c_q``. This one
     rule contains part 1 (the ``c_a <-> c_b`` swap, eq. 55), part 2 (the
     ``(Delta - Delta_tilde) * t`` residual, eq. 57) and part 3 (the constant
-    per-qubit AC-Stark offset ``AC_STARK_PHASE_Q0``/``Q1``). Part 3 must ride
+    per-qubit AC-Stark offset the edge's ``ac_stark_phase_q1``/``q2``). Part 3 must ride
     inside the register like this rather than sit beside the gate as a bare
     constant ``Rz`` -- see ``_iswap_rz_corrections``.
 
@@ -422,11 +398,11 @@ def iswap_RPE_f(
     recalibrating the qubits updates the correction on the next call.
 
     That residual -- the part of the detuning the pump does *not* already
-    cancel, set by the AC Stark shift during pumping -- is on the ~100 kHz
-    scale, not the full ~260 MHz bare detuning: the pump imprints
+    cancel, set by the AC Stark shift during pumping -- is much smaller than
+    the full bare detuning: the pump imprints
     ``Delta_tilde * t`` on the transferred excitation for free (eq. 53's
     off-diagonal ``e^{i phi_s}``). The qubits' own f01 reproducibility
-    (observed to drift by >100 kHz within a single calibration run) is
+    (f01 can drift even within a single calibration run) can be
     comparable to the residual itself, so a small leftover offset is
     expected.
 
@@ -442,12 +418,12 @@ def iswap_RPE_f(
     -----
     Part 1 alone is a no-op in this schedule: ``index_to_operation`` maps
     every Clifford to a physical ``Rxy``, so there are no virtual-Z gates
-    and ``c_a = c_b = 0`` until part 2 or ``AC_STARK_PHASE_Q0``/``Q1`` seeds
+    and ``c_a = c_b = 0`` until part 2 or the edge's ``ac_stark_phase_q1``/``q2`` seeds
     the register.
 
     The pump's own phase is not an argument here: it is set on the generator
     (R&S SGS100A ``.phase()``) and lands in the measured
-    ``AC_STARK_PHASE_Q0``/``Q1``, which ``_iswap_rz_corrections`` already
+    the edge's ``ac_stark_phase_q1``/``q2``, which ``_iswap_rz_corrections`` already
     carries. That is well posed because dissertation part 4 is handled in
     hardware -- the pump LO is derived by mixing the two qubit generators, so
     ``abs(G_a - G_b) = G_s`` holds and their phase drift cancels. The pump's
@@ -467,7 +443,6 @@ def iswap_RPE_f(
         qubits = [q for q in qubit_specifier]
 
     qubit_names = [qubit.name for qubit in qubits]
-    readout_duration = max_readout_duration(qubits)
 
     n = len(qubit_names)
     if n not in (1, 2):
@@ -505,13 +480,8 @@ def iswap_RPE_f(
 
             sched.add(index_to_operation(qubit_names, operation_buffer_time, clifford_gate_idx=final_clifford))
 
-            measure_with_twpa(
-                sched,
-                *qubit_names,
-                readout_duration=readout_duration,
-                acq_index=acq_idx,
-                acq_protocol=acq_protocol,
-            )
+            ro_pulse = sched.add(Measure(*qubit_names, acq_index=acq_idx, acq_protocol=acq_protocol))
+            sched.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: twpa_marker pass
 
         sched.add(IdlePulse(duration=4e-9))
         return sched
@@ -580,7 +550,7 @@ def iswap_RPE_theta_sum(
     neighbouring single-qubit pulses.
 
     ``iswap_spacing`` (seconds, multiple of 4 ns) inserts an idle between
-    consecutive iSWAPs of the train (default 0: back to back, 26 ns RF gap).
+    consecutive iSWAPs of the train (default 0: back to back, ISWAP_LEAD RF gap).
     Used to test whether the per-gate phase depends on how close the pump
     pulses are. The idle adds qubit-detuning phase ``360 (df1 + df2) *
     spacing`` per pair, which the caller has to account for.
@@ -621,7 +591,6 @@ def iswap_RPE_theta_sum(
         qubits = [q for q in qubit_specifier]
 
     qubit_names = [qubit.name for qubit in qubits]
-    readout_duration = max_readout_duration(qubits)
 
     n = len(qubit_names)
     if n != 2:
@@ -661,13 +630,8 @@ def iswap_RPE_theta_sum(
                 sched.add(IdlePulse(duration=train_padding))
             sched.add(index_to_operation(qubit_names, operation_buffer_time, clifford_gate_idx=final_clifford))
 
-            measure_with_twpa(
-                sched,
-                *qubit_names,
-                readout_duration=readout_duration,
-                acq_index=acq_idx,
-                acq_protocol=acq_protocol,
-            )
+            ro_pulse = sched.add(Measure(*qubit_names, acq_index=acq_idx, acq_protocol=acq_protocol))
+            sched.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: twpa_marker pass
 
         sched.add(IdlePulse(duration=4e-9))
         return sched
@@ -740,7 +704,7 @@ def iswap_RPE_d(
         correction is applied and no compile pass is done. The pump
         frequency is read from its iSWAP edge config, so it needs no
         separate argument. The pump's own phase offset is set on the
-        generator and absorbed into ``AC_STARK_PHASE_Q0``/``Q1``.
+        generator and absorbed into the edge's ``ac_stark_phase_q1``/``q2``.
     """
     # ---- Error handling and argument parsing ---- #
     lengths = np.asarray(lengths, dtype=int)
@@ -751,7 +715,6 @@ def iswap_RPE_d(
         qubits = [q for q in qubit_specifier]
 
     qubit_names = [qubit.name for qubit in qubits]
-    readout_duration = max_readout_duration(qubits)
 
     n = len(qubit_names)
     if n not in (1, 2):
@@ -772,8 +735,8 @@ def iswap_RPE_d(
                 sched.add(ResetClockPhase(clock=f"{qubit_name}.01"), ref_op=qubit_reset, ref_pt="end")
 
             sched.add(index_to_operation(qubit_names, operation_buffer_time, clifford_gate_idx=3))
-            sched.add(MarkerPulse(duration=sqrt_iswap_duration, port="snail:switch"), rel_time=26e-9-_gates.iSWAP_DELAY)
-            sched.add(IdlePulse(duration=_gates.iSWAP_DELAY + _gates.ISWAP_SETTLE))
+            sched.add(MarkerPulse(duration=sqrt_iswap_duration, port="snail:switch"), rel_time=settings.ISWAP_LEAD - settings.pump_latency())
+            sched.add(IdlePulse(duration=settings.pump_latency() + settings.ISWAP_SETTLE))
             sched.add(index_to_operation(qubit_names, operation_buffer_time, clifford_gate_idx=3))
 
             for m_i, clifford_gate_idx in enumerate(range(m)):
@@ -784,16 +747,11 @@ def iswap_RPE_d(
                     sched.add(Rz(qubit=qubit_names[1], theta=theta_q1))
 
             sched.add(index_to_operation(qubit_names, operation_buffer_time, clifford_gate_idx=3))
-            sched.add(MarkerPulse(duration=sqrt_iswap_duration, port="snail:switch"), rel_time=26e-9-_gates.iSWAP_DELAY)
-            sched.add(IdlePulse(duration=_gates.iSWAP_DELAY + _gates.ISWAP_SETTLE))
+            sched.add(MarkerPulse(duration=sqrt_iswap_duration, port="snail:switch"), rel_time=settings.ISWAP_LEAD - settings.pump_latency())
+            sched.add(IdlePulse(duration=settings.pump_latency() + settings.ISWAP_SETTLE))
 
-            measure_with_twpa(
-                sched,
-                *qubit_names,
-                readout_duration=readout_duration,
-                acq_index=acq_idx,
-                acq_protocol=acq_protocol,
-            )
+            ro_pulse = sched.add(Measure(*qubit_names, acq_index=acq_idx, acq_protocol=acq_protocol))
+            sched.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: twpa_marker pass
 
         sched.add(IdlePulse(duration=4e-9))
         return sched
@@ -854,7 +812,6 @@ def iswap_delay_schedule(
         qubits = [q for q in qubit_specifier]
 
     qubit_names = [qubit.name for qubit in qubits]
-    readout_duration = max_readout_duration(qubits)
 
     n = len(qubit_names)
     if n not in (1, 2):
@@ -872,19 +829,12 @@ def iswap_delay_schedule(
         first_pulse = sched.add(index_to_operation(qubit_names, 0, clifford_gate_idx=gate_idx))
 
         gate_sched = index_to_operation(qubit_names, 0, clifford_gate_idx=5760)
-        swap_pulse = sched.add(gate_sched, ref_op=first_pulse, ref_pt="end", rel_time=delay-120e-9)
+        swap_pulse = sched.add(gate_sched, ref_op=first_pulse, ref_pt="end", rel_time=delay - settings.pump_latency())
 
         # sched.add(index_to_operation(qubit_names, operation_buffer_time, clifford_gate_idx=gate_idx))
-        measure_with_twpa(
-            sched,
-            *qubit_names,
-            readout_duration=readout_duration,
-            acq_index=acq_idx,
-            acq_protocol=acq_protocol,
-            ref_op=swap_pulse,
-            ref_pt="end",
-            rel_time=0,
-        )
+        ro_pulse = sched.add(Measure(*qubit_names, acq_index=acq_idx, acq_protocol=acq_protocol),
+            ref_op=swap_pulse, ref_pt="end", rel_time=0)
+        sched.add(IdlePulse(duration=4e-9), ref_op=ro_pulse, ref_pt="end")  # TWPA marker: twpa_marker pass
 
     sched.add(IdlePulse(duration=4e-9))
     return sched

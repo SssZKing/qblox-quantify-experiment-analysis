@@ -1057,10 +1057,9 @@ def extract_angles(U, tol=1e-2, phi_p=0):
         # vanish as the gate approaches the identity -- the same degeneracy that sends this
         # branch to the diagonal in the first place. Whenever the diagonal is the better
         # conditioned estimator, phi_zz must be rebuilt from it too, or it silently inherits
-        # the degeneracy that theta_1/theta_2 just escaped. Measured on the five 20260910
-        # idle-reference runs (theta_p = 0.18 deg): off-diagonal route gives phi_zz scattering
-        # +48 to -16 deg run to run, diagonal route gives -80.26 +- 0.09 deg, which is the
-        # passive ZZ over the 518 ns window to 0.5% of the independently measured 432.5 kHz.
+        # the degeneracy that theta_1/theta_2 just escaped. Near the identity (e.g. an idle
+        # reference) the off-diagonal route scatters widely from run to run, while the diagonal
+        # route is stable and reproduces the passive ZZ phase over the gate window.
         out['theta_sum'] = _wrap(out['theta_1'] + out['theta_2'])
         out['phi_zz']    = _wrap(out['theta_s'] - out['theta_sum'])
     else:
@@ -1136,9 +1135,9 @@ def gst_ds_datasets_homogeneity(ds_list):
     converted into apparent depolarization: the fit reports a lower fidelity with the loss
     showing up in the non-unitary column, indistinguishable from real decoherence.
 
-    Measured on the five 20260909/10 runs: ratio 2.76, with the pairwise total-variation
-    distance growing monotonically with time separation (0.016 adjacent, 0.024 across
-    4.4 hours, against a 0.011 shot-noise floor) -- i.e. genuine drift, not scatter.
+    To tell drift from scatter, compare the pairwise total-variation distance between runs
+    with their time separation: genuine drift makes it grow with the separation, well above
+    the shot-noise floor.
     """
     C = np.stack([_gst_ds_counts(d) for d in ds_list])       # (n_runs, n_circuits, 4)
     N = C.sum(axis=2)

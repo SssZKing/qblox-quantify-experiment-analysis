@@ -15,7 +15,7 @@ the unused ``Cluster``/``ClusterType`` from qblox-instruments.
 """
 
 # Third-party names the old module exposed through ``import *``; callers such as
-# calibration_nodes and the SNL315 notebook rely on some of them.
+# calibration_nodes and the lab notebooks rely on some of them.
 import json
 import re
 from datetime import datetime
