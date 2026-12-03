@@ -7,11 +7,12 @@ the readout pulse reaches the TWPA, so the marker starts ``TWPA_RINGUP`` (plus
     marker start    = readout start + TWPA_DELAY - TWPA_RINGUP
     marker duration = readout duration + TWPA_RINGUP + TWPA_TAIL
 
-The single-qubit builders add their readout through :func:`measure_with_twpa` (gate
-level ``Measure``) or :func:`add_twpa_marker` (pulse level readout), so the timing
-lives in one place.
+Builders with a pulse-level readout (readout pulse plus acquisition) add the marker
+with :func:`add_twpa_marker`, so the timing lives in one place. :func:`measure_with_twpa`
+(a ``Measure`` plus its hand-written marker) is kept for scripts.
 
-The two-qubit builders (RB, iSWAP, tomography, GST) add a plain ``Measure`` followed by a
+The schedule builders that read out with a gate-level ``Measure`` (single-qubit, RB,
+iSWAP, tomography, GST, the hardware runners) add a plain ``Measure`` followed by a
 4 ns idle, and the marker comes from a device-compilation pass instead::
 
     from qqea.schedules.twpa import install_twpa_measure

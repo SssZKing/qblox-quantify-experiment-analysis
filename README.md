@@ -64,7 +64,7 @@ from qqea.schedules.twpa import set_twpa_pump
 set_twpa_pump(qubit2, False)
 ```
 
-The two-qubit builders (RB, iSWAP, tomography, GST) add a plain `Measure` and get the TWPA marker from a compile pass, which has to be installed once per `QuantumDevice` instance:
+The builders that read out with a gate-level `Measure` (single-qubit, RB, iSWAP, tomography, GST, the hardware runners) add a plain `Measure` and get the TWPA marker from a compile pass, which has to be installed once per `QuantumDevice` instance (builders with a pulse-level readout, such as the spectroscopy ones, add their own marker):
 
 ```python
 from qqea.schedules.twpa import install_twpa_measure
