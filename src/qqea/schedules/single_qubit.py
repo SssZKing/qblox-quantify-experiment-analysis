@@ -10,6 +10,7 @@ their marker themselves; the pass leaves a schedule level that already has one a
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, List, Literal, Optional, Union
 
 import numpy as np
@@ -34,6 +35,7 @@ from quantify_scheduler.schedules.schedule import Schedule
 
 from qqea.schedules import settings
 from qqea.schedules.active_reset import add_active_reset
+from qqea.schedules.elements import RXY12_DEFAULT_DURATION, element_rxy12
 from qqea.schedules.twpa import (
     TWPA_DELAY,
     TWPA_RINGUP,
@@ -53,19 +55,23 @@ if TYPE_CHECKING:
 
 STARK_LEAD = 10e-6  # Stark tone turns on this long before the end of Reset
 
-# e-f Gaussian pulse of the e-f builders: default duration, and the amplitude, which is a device calibration (no default
-# here: pass ``e2f_amp`` or set ``E2F_G_AMP`` on this module from the device setup)
-E2F_DURATION = 400e-9
-E2F_G_AMP = None
+def _e2f_pulse(qubit, amp: float | None, duration: float | None, needed: bool = True) -> tuple[float | None, float]:
+    """e-f Gaussian pulse amplitude and duration of ``qubit`` (an element or its name).
 
-def _e2f_pulse(amp: float | None, duration: float | None, needed: bool = True) -> tuple[float | None, float]:
-    """e-f Gaussian pulse amplitude and duration, defaulting to E2F_G_AMP and E2F_DURATION. Raises if no amplitude is
-    set and the schedule plays the e-f pulse (``needed``); a schedule without it gets ``None``."""
-    amp = E2F_G_AMP if amp is None else amp
+    An explicit ``amp`` / ``duration`` wins; otherwise the element's ``rxy12`` submodule
+    (:mod:`qqea.schedules.elements`) gives them; the duration falls back to ``RXY12_DEFAULT_DURATION``. Raises if no
+    amplitude is set and the schedule plays the e-f pulse (``needed``); a schedule without it gets ``None``.
+    """
+    sub = element_rxy12(qubit)
+    if amp is None and sub is not None and math.isfinite(sub.amp180()):
+        amp = sub.amp180()
+    if duration is None:
+        duration = sub.duration() if sub is not None else RXY12_DEFAULT_DURATION
     if amp is None and needed:
-        raise ValueError("e-f pulse amplitude not set: pass e2f_amp=... or set qqea.schedules.single_qubit.E2F_G_AMP "
-                         "from the device calibration")
-    return amp, (E2F_DURATION if duration is None else duration)
+        name = getattr(qubit, "name", qubit)
+        raise ValueError(f"e-f pulse amplitude of {name} not set: pass e2f_amp=... or set {name}.rxy12.amp180 "
+                         "(qqea.schedules.elements.add_rxy12)")
+    return amp, duration
 
 
 def _broadcast_amp_duration(amp, duration) -> tuple[np.ndarray, np.ndarray]:
@@ -1075,7 +1081,7 @@ def readout_calibration_sched(
     e2f_duration: float | None = None,
 ) -> Schedule:
     prepared_states = list(prepared_states)
-    e2f_amp, e2f_duration = _e2f_pulse(e2f_amp, e2f_duration, needed=2 in prepared_states)
+    e2f_amp, e2f_duration = _e2f_pulse(qubit, e2f_amp, e2f_duration, needed=2 in prepared_states)
 
     qubit = qubit.name
     
@@ -1333,15 +1339,6 @@ def f_state_rabi_sched(
             ),
             label=f"Rabi_pulse {i}",
         )
-        # square_pulse = schedule.add(
-        #     SquarePulse(
-        #         duration=duration,
-        #         amp=amp,
-        #         port=port,
-        #         clock=clock,
-        #     ),
-        #     label=f"Spuare_pulse {i}",
-        # )
         
         # N.B. acq_channel is not specified
         ro_pulse = schedule.add(Measure(qubit, acq_index=i), label=f"Measurement {i}")
@@ -1366,7 +1363,7 @@ def f_state_cavity(
     e2f_amp: float | None = None,
     e2f_duration: float | None = None,
 ) -> Schedule:
-    e2f_amp, e2f_duration = _e2f_pulse(e2f_amp, e2f_duration)
+    e2f_amp, e2f_duration = _e2f_pulse(qubit, e2f_amp, e2f_duration)
     
     schedule = Schedule("Dressed f Cavity(TWPA)", repetitions)
     schedule.add_resource(ClockResource(name=clock, freq=frequencies.flat[0]))
@@ -1445,7 +1442,7 @@ def f_state_t1(
     e2f_amp: float | None = None,
     e2f_duration: float | None = None,
 ) -> Schedule:
-    e2f_amp, e2f_duration = _e2f_pulse(e2f_amp, e2f_duration, needed=bool(np.any(np.asarray(case) == 2)))
+    e2f_amp, e2f_duration = _e2f_pulse(qubit, e2f_amp, e2f_duration, needed=bool(np.any(np.asarray(case) == 2)))
     
     qubit = qubit.name
     
@@ -1507,7 +1504,7 @@ def multiplex_IQ(
     e2f_duration: float | None = None,
 ) -> Schedule:
     prepared_states = list(prepared_states)
-    e2f_amp, e2f_duration = _e2f_pulse(e2f_amp, e2f_duration, needed=2 in prepared_states)
+    e2f_amp, e2f_duration = _e2f_pulse(qubit, e2f_amp, e2f_duration, needed=2 in prepared_states)
 
     readout_duration = qubit.measure.pulse_duration()
     acquisition_delay = qubit.measure.acq_delay()
@@ -1595,7 +1592,7 @@ def RO_raw_trace(
     e2f_duration: float | None = None,
 ) -> Schedule:
     prepared_states = list(prepared_states)
-    e2f_amp, e2f_duration = _e2f_pulse(e2f_amp, e2f_duration, needed=2 in prepared_states)
+    e2f_amp, e2f_duration = _e2f_pulse(qubit, e2f_amp, e2f_duration, needed=2 in prepared_states)
 
     readout_duration = qubit.measure.pulse_duration()
     acquisition_delay = qubit.measure.acq_delay()
@@ -1684,7 +1681,7 @@ def rabi_population(
     e2f_amp: float | None = None,
     e2f_duration: float | None = None,
 ) -> Schedule:
-    e2f_amp, e2f_duration = _e2f_pulse(e2f_amp, e2f_duration)
+    e2f_amp, e2f_duration = _e2f_pulse(qubit, e2f_amp, e2f_duration)
 
     qubit = qubit.name
     
@@ -1705,15 +1702,6 @@ def rabi_population(
                 ),
                 label=f"Theta Pulse {i}",
             )
-            # square_pulse = schedule.add(
-            #     SquarePulse(
-            #         duration=E2F_DURATION,
-            #         amp=E2F_G_AMP * angle/180,
-            #         port=f"{qubit}:fs",
-            #         clock=f"{qubit}.12",
-            #     ),
-            #     label=f"Spuare_pulse {i}",
-            # )
             schedule.add(X(qubit))
 
         elif case == 2:
@@ -1729,15 +1717,6 @@ def rabi_population(
                 ),
                 label=f"Theta Pulse {i}",
             )
-            # square_pulse = schedule.add(
-            #     SquarePulse(
-            #         duration=E2F_DURATION,
-            #         amp=E2F_G_AMP * angle/180,
-            #         port=f"{qubit}:fs",
-            #         clock=f"{qubit}.12",
-            #     ),
-            #     label=f"Spuare_pulse {i}",
-            # )
             schedule.add(X(qubit))
             
         else:
@@ -2137,7 +2116,7 @@ def pump_RPM(
     e2f_amp: float | None = None,
     e2f_duration: float | None = None,
 ) -> Schedule:
-    e2f_amp, e2f_duration = _e2f_pulse(e2f_amp, e2f_duration)
+    e2f_amp, e2f_duration = _e2f_pulse(qubit, e2f_amp, e2f_duration)
 
     qubit = qubit.name
 

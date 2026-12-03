@@ -23,6 +23,7 @@ src/qqea/
         active_reset.py           active reset engines: quantify ConditionalOperation, hand-written Q1ASM
         twpa.py                   TWPA pump marker for readout, per-qubit on/off switch, compile pass
         edges.py                  CompositeiSWAPEdge, the iSWAP edge for the quantum device
+        elements.py               rxy12: per-qubit e-f pulse calibration on the element (add_rxy12, TransmonElementEF)
         clifford/                 Clifford group and RB sequences, adapted from PycQED (MIT)
     experiments/                  running experiments
         calibration_nodes.py      CalibrationNodes: resonator/qubit/gate calibration routines
