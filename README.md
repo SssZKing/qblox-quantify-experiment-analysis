@@ -42,7 +42,14 @@ src/qqea/
         state.py                  two-qubit density matrices: linear inversion, MLE
         process.py                process tomography: linear inversion, CPTP MLE, SPAM correction, fidelities
         iswap.py                  5-parameter iSWAP model and angle extraction
-        gst.py                    Quantify GST datasets to pyGSTi
+        gst/                      gate set tomography
+            dataset.py            Quantify GST datasets to pyGSTi
+            model.py              iSWAP_RPE target model, germ sets per theta_p
+            analysis.py           standard + context fit, design check, resolve_phi_zz (edge / model / auto target)
+            composite.py          gauge-invariant k = 1 / 2 / 4 run composites, budget, population transfer
+            context_split.py      first-vs-later extra error, first-pulse split by neighbouring qubit
+        qpt/                      readout-aware pooled + per-run QPT from npz runs (driver), summarize
+        qst/                      state tomography after X90 + N iSWAPs (tomo_iswapN), MLE / fidelity helpers
         plotting.py               3D chi-matrix plots
         tomography.py             the old flat tomography_tools namespace
 ```

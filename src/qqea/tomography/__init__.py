@@ -1,7 +1,9 @@
 """State and process tomography, MLE reconstruction, GST dataset helpers.
 
 Modules: ``state`` (density matrices), ``process`` (QPT), ``iswap`` (iSWAP model and angles),
-``gst`` (pyGSTi datasets) and ``plotting``. Everything public is importable from here.
+``gst`` (pyGSTi datasets; subpackage: ``gst.model``, ``gst.analysis`` with the design check and resolve_phi_zz,
+``gst.composite``, ``gst.context_split``), ``qpt`` (readout-aware pooled QPT driver), ``qst`` (tomo_iswapN state tomography)
+and ``plotting``. Everything public in state / process / iswap / gst datasets is importable from here.
 Importing the package does not import matplotlib (until a plotting function is used) or pyGSTi.
 ``qqea.tomography.tomography`` is the old flat ``tomography_tools`` namespace, kept for
 ``from tomography_tools import *`` style code.
