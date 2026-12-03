@@ -1,4 +1,10 @@
-"""iSWAP virtual-Z phase compensation (dissertation section 4.3.2)."""
+"""iSWAP virtual-Z phase compensation (dissertation section 4.3.2).
+
+The detuning residual and the AC-Stark phases come from the device config (the iSWAP edge),
+the context phases of back-to-back iSWAPs from ``settings.ISWAP_CONTEXT_PHASE``, and the iSWAP
+times from the compiled schedule (``compute_iswap_t1``, which also expands DG645 pump trains
+when ``settings.ISWAP_DG645`` is set). See ``iswap_phase_compensation.md``.
+"""
 
 from __future__ import annotations
 
@@ -6,39 +12,13 @@ import math
 
 from quantify_scheduler import Schedule
 
-from qqea.schedules import gates as _gates
-
-# Edge iswap.pulse_amp (dBm) at or below which the pump counts as off: the idle reference of
-# process tomography runs the iSWAP schedule with pulse_amp(-100), and only that may skip the
-# virtual-Z corrections (process_tomography_schedule raises otherwise).
-PUMP_OFF_DBM = -60.0
-
-
-# Individual per-qubit AC-Stark phase correction (dissertation part 3), applied on every
-# iSWAP occurrence. Unlike parts 1+2 (_detuning_residual), this isn't derived from calibrated
-# f01/pump frequency -- it's a single constant per qubit, measured directly by experiment.
-#
-# The live values are the iSWAP edge parameters qubit1_qubit2.iswap.ac_stark_phase_q1/q2
-# (read by _ac_stark_phases, saved in every dataset snapshot). These two module constants
-# are only the fallback for an edge that does not have those parameters.
-#
-# They are consumed in exactly one place: _iswap_rz_corrections, which folds them into the
-# same per-qubit phase register as parts 1+2 so the iSWAP's frame exchange propagates them.
-# Do NOT reintroduce them as a bare constant Rz beside the gate -- that is correct only for
-# the first iSWAP of a block and leaves floor(n/2)*(Q0 - Q1) of differential Z error after
-# that (see _iswap_rz_corrections). Every scheduling path already routes through
-# _iswap_rz_corrections, so the Clifford (RB/RPE/QPT) and pyGSTi-circuit (GST) builders stay
-# in sync by construction. Note the corollary: they now apply only when phase correction is
-# enabled at all, i.e. when quantum_device / correction_phase is supplied.
-AC_STARK_PHASE_Q0 = 98.5 # 77.86 # 60.74 #-5.15-6.15-0.07 #-26.36-13.05-6.15-6.31 #-92.73 - 16.17
-
-
-AC_STARK_PHASE_Q1 = -106.5 #-56.32 #-42.97 # 3.61-2.00+4.69 #34.11+9.88+4.16+1.22 #140.72 - 14.61 + 2.29
+from qqea.schedules import settings
 
 
 # --------------------------------------------------------------------------
 # iSWAP virtual-Z phase compensation (dissertation section 4.3.2)
 # --------------------------------------------------------------------------
+
 
 def _detuning_residual(qubits, quantum_device) -> float:
     """
@@ -94,9 +74,9 @@ def _ac_stark_phases(qubits, quantum_device) -> tuple[float, float]:
     ``qubits`` order.
 
     Keeping them on the edge puts them in every dataset snapshot next to the
-    pump frequency they were calibrated with. If the edge has no such
-    parameters (an older ``CompositeiSWAPEdge``), falls back to the
-    module-level ``AC_STARK_PHASE_Q0``/``AC_STARK_PHASE_Q1`` with a warning.
+    pump frequency they were calibrated with. They are read only from the edge:
+    an edge without them (an older ``CompositeiSWAPEdge``) or no edge raises
+    (there are no module-level fallback constants).
     """
     for edge_name, swapped in ((f"{qubits[0].name}_{qubits[1].name}", False),
                                (f"{qubits[1].name}_{qubits[0].name}", True)):
@@ -108,17 +88,58 @@ def _ac_stark_phases(qubits, quantum_device) -> tuple[float, float]:
         if "ac_stark_phase_q1" in iswap_params and "ac_stark_phase_q2" in iswap_params:
             phases = (iswap_params["ac_stark_phase_q1"](), iswap_params["ac_stark_phase_q2"]())
             return phases[::-1] if swapped else phases
-        break
-    print(
-        "Warning: iSWAP edge has no ac_stark_phase_q1/q2 parameters -- using the "
-        f"module constants AC_STARK_PHASE_Q0/Q1 = ({AC_STARK_PHASE_Q0}, {AC_STARK_PHASE_Q1})."
-    )
-    return (AC_STARK_PHASE_Q0, AC_STARK_PHASE_Q1)
+        raise ValueError(f"iSWAP edge {edge_name} has no ac_stark_phase_q1 / ac_stark_phase_q2 parameters; the AC-Stark "
+                         "phases are read only from the edge (use a CompositeiSWAPEdge that has them).")
+    raise ValueError(f"no iSWAP edge between {qubits[0].name} and {qubits[1].name} in the quantum device; the AC-Stark "
+                     "phases are read from it.")
+
+
+def _iswap_pulse_duration(qubits, quantum_device) -> float:
+    """The iSWAP edge's configured pump pulse duration (s), looked up like
+    ``_ac_stark_phases``."""
+    for edge_name in (f"{qubits[0].name}_{qubits[1].name}", f"{qubits[1].name}_{qubits[0].name}"):
+        try:
+            edge = quantum_device.get_edge(edge_name)
+        except KeyError:
+            continue
+        return float(edge.iswap.pulse_duration())
+    raise ValueError(f"No iSWAP edge found for {qubits[0].name}/{qubits[1].name}.")
+
+
+def iswap_context_phases(
+    t_list: list[float], pulse_duration: float, context: dict | None = None,
+) -> list[tuple[float, float]] | None:
+    """
+    Per-iSWAP context phases ``(phi_q0, phi_q1)`` in degrees for one block's
+    chronological iSWAP times (RF start, seconds since the phase reset, as from
+    ``compute_iswap_t1``), from ``context`` (default:
+    ``settings.ISWAP_CONTEXT_PHASE``; see there). ``None`` if compensation is off.
+
+    An iSWAP continues a back-to-back run when its RF starts at most
+    ``context["max_gap"]`` after the previous iSWAP's RF ended
+    (``t_k - t_(k-1) - pulse_duration``). The first iSWAP of every run gets
+    (0, 0) -- it is the isolated gate the Stark phases are nulled on -- and the
+    j-th further iSWAP of the run gets ``context["train"][j - 1]`` (the last
+    entry repeats). Only the iSWAPs in ``t_list`` are seen, so a pump pulse that
+    is not in it (warm-up, sqrt-iSWAP) does not start or continue a run.
+    """
+    if context is None:
+        context = settings.ISWAP_CONTEXT_PHASE
+    if not context:
+        return None
+    max_gap, train = float(context["max_gap"]), list(context["train"])
+    out, run = [], 0
+    for k, t in enumerate(t_list):
+        gap = t - t_list[k - 1] - pulse_duration if k > 0 else None
+        run = run + 1 if (gap is not None and gap <= max_gap + 1e-12) else 0
+        out.append((0.0, 0.0) if run == 0 else tuple(float(v) for v in train[min(run, len(train)) - 1]))
+    return out
 
 
 def _iswap_rz_corrections(
     t_list: list[float], detuning_residual: float,
     ac_stark: tuple[float, float] | None = None,
+    context: list[tuple[float, float]] | None = None,
 ) -> list[tuple[float, float]]:
     """
     Turn a chronological list of iSWAP times (seconds since the phase reset)
@@ -135,7 +156,7 @@ def _iswap_rz_corrections(
     at zero, so the caller must pass one block's worth of times at a time
     (each block begins at its own ``ResetClockPhase``).
 
-    ``phi_AC`` (dissertation part 3, ``AC_STARK_PHASE_Q0/Q1``) MUST enter here,
+    ``phi_AC`` (dissertation part 3, the edge's ``ac_stark_phase_q1/q2``) MUST enter here,
     inside the register, and not as a bare constant ``Rz`` next to the gate.
     Both forms agree on the first iSWAP of a block, but from the second on they
     diverge: the register's ``c_q0 <-> c_q1`` exchange means the correction the
@@ -144,18 +165,23 @@ def _iswap_rz_corrections(
     Applying the constant outside the register leaves a residual differential
     error of ``floor(n/2) * (phi_AC_q0 - phi_AC_q1)``, i.e. a *different* Z frame
     on the 1st and 2nd occurrence of the gate within one circuit. That is not a
-    per-gate constant, so nothing downstream can absorb it. GST on
-    20260903-1832 measured exactly this: -130/+113 deg of equal-and-opposite Z
-    between its 1-iSWAP and 2-iSWAP circuits, against -+126.55 deg predicted
-    from the (-92.73, +140.72) constants then in use, and a 2*DeltaLogL 8x
-    worse than the same experiment with the constants zeroed (20260903-2029).
+    per-gate constant, so nothing downstream can absorb it. In GST it shows up
+    as equal-and-opposite Z errors between the circuits with one and with two
+    iSWAPs, of the size predicted from the constants in use, and as a much
+    worse fit than the same experiment with the constants zeroed.
 
     Parameters
     ----------
     ac_stark
         ``(phi_AC_q0, phi_AC_q1)`` in degrees. Every schedule builder passes
-        the edge's values (``_ac_stark_phases``). ``None`` falls back to the
-        module-level ``AC_STARK_PHASE_Q0``/``AC_STARK_PHASE_Q1``.
+        the edge's values (``_ac_stark_phases``). Required: there is no module
+        fallback (the phases live only on the edge).
+    context
+        Optional per-iSWAP ``(phi_q0, phi_q1)`` in degrees, one per entry of
+        ``t_list`` (from ``iswap_context_phases``): the extra phase measured on
+        the excitation arriving on q0 / q1 at that iSWAP because it closely
+        follows another pump pulse. Subtracted in the register next to
+        ``phi_AC``. ``None`` = no context compensation.
 
     Notes
     -----
@@ -168,19 +194,23 @@ def _iswap_rz_corrections(
     equal-and-opposite Z on the two frames is exactly a shift of the drive
     phase by twice the amount, so ``phi_p`` is pure gauge. The physical knob is
     the pump generator's own phase (R&S SGS100A ``.phase()``); whatever it is
-    set to shows up in the measured ``AC_STARK_PHASE_Q0``/``Q1`` and is
+    set to shows up in the measured edge ``ac_stark_phase_q1``/``q2`` and is
     corrected from there.
     """
     if ac_stark is None:
-        ac_stark = (AC_STARK_PHASE_Q0, AC_STARK_PHASE_Q1)
+        raise ValueError("ac_stark is required: pass the edge's values (_ac_stark_phases(qubits, quantum_device)).")
     ac_q0, ac_q1 = ac_stark
+
+    if context is not None and len(context) != len(t_list):
+        raise ValueError(f"context has {len(context)} entries for {len(t_list)} iSWAP times.")
 
     corrections = []
     c_q0, c_q1 = 0.0, 0.0
-    for t in t_list:
+    for k, t in enumerate(t_list):
         residual = 360.0 * detuning_residual * t
-        new_c_q0 = c_q1 - residual + ac_q0
-        new_c_q1 = c_q0 + residual + ac_q1
+        x_q0, x_q1 = context[k] if context is not None else (0.0, 0.0)
+        new_c_q0 = c_q1 - residual + ac_q0 - x_q0
+        new_c_q1 = c_q0 + residual + ac_q1 - x_q1
         corrections.append((new_c_q0 - c_q0, new_c_q1 - c_q1))
         c_q0, c_q1 = new_c_q0, new_c_q1
     return corrections
@@ -235,8 +265,23 @@ def compute_iswap_t1(sched: Schedule, quantum_device) -> list[float]:
     # fires *before* its own block's reset, the gate gets anchored to the
     # previous block, and ``t`` picks up a whole Reset thermalisation.
     t1_list = []
+    if settings.ISWAP_DG645:
+        # DG645 path: each marker triggers a train of k pulses starting `latency` after its edge; k from the
+        # marker length (= train length, see pygsti_circuit_to_operation). One t per pulse.
+        width, gap = (float(settings.ISWAP_DG645[k]) for k in ("width", "gap")); lat = settings.pump_latency()
+        durations = table.loc[table["port"] == "snail:switch", "duration"].tolist()
+        for t_marker, dur in zip(iswap_times, durations):
+            k = int(round((dur + gap) / (width + gap)))
+            if k < 1 or abs(k * width + (k - 1) * gap - dur) > 1e-12:
+                raise ValueError(f"snail:switch marker of {dur*1e9:.1f} ns is not a train of {width*1e9:.0f} ns pulses "
+                                 f"with {gap*1e9:.0f} ns gaps.")
+            t_rf0 = t_marker + lat
+            preceding_resets = [t for t in reset_times if t <= t_rf0]
+            t_ref = max(preceding_resets) if preceding_resets else 0.0
+            t1_list.extend(t_rf0 + j * (width + gap) - t_ref for j in range(k))
+        iswap_times = []
     for t_marker in iswap_times:
-        t_rf = t_marker + _gates.iSWAP_DELAY
+        t_rf = t_marker + settings.pump_latency()
         preceding_resets = [t for t in reset_times if t <= t_rf]
         t_ref = max(preceding_resets) if preceding_resets else 0.0
         t1_list.append(t_rf - t_ref)

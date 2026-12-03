@@ -50,8 +50,9 @@ class IswapStarkNodes(NodeBase):
         ``n < -delta``: ``m+ - m- = 2 delta``, ``n = -(m+ + m-)/2``.
         Returns ``None`` if none holds within tolerance (drift between the two
         runs, or a fold past 0/180 deg). The tolerance includes 3x the
-        combined fit error ``err``: RPE_f rates carry 2-4 deg, so a fixed 15%
-        rejected a 6.8 deg mismatch that was within 2 sigma (2026-10-02).
+        combined fit error ``err``: RPE_f rates carry fit errors of a few
+        degrees, so a fixed relative tolerance alone rejects mismatches that
+        are within 2 sigma.
         """
         tol = max(3.0, 0.15 * 2 * delta, 3 * err)
         candidates = []
@@ -131,9 +132,8 @@ class IswapStarkNodes(NodeBase):
             schedules. ``q.measure.acq_channel`` is set to 0 / 1.
         offset : float, optional
             Per-qubit offset in degrees (default 15, i.e. +/-30 on the
-            difference). With 10, one side's rate drops to 10-18 deg per
-            repetition -- under one cycle in 15 repetitions -- and the fit is
-            rejected; 15-16 fitted to 0.8-2.3 deg every time (2026-10-02).
+            difference). Too small an offset lets one side's rate drop
+            below one cycle over the repetitions, and that fit is rejected.
         length_setpoints : np.ndarray, optional
             RPE_f repetitions (default 1..15).
         repetitions : int, optional
@@ -196,11 +196,11 @@ class IswapStarkNodes(NodeBase):
         two magnitudes locate the null with its sign (``_bracket_null``).
 
         ``iswap_spacing`` (default 116 ns, one single-qubit slot) separates the
-        iSWAPs as in a real circuit. Back to back (spacing 0, 26 ns RF gap) a
-        pump pulse lowers the sum phase of the next iSWAP by ~14 deg, so a
-        back-to-back calibration is ~30 deg off for any circuit with a 1Q gate
-        between iSWAPs (measured 2026-10-02; with spacing >= ~100 ns the
-        RPE and single-gate tomography sums agree within ~3 deg).
+        iSWAPs as in a real circuit. Back to back (spacing 0) a pump pulse
+        lowers the sum phase of the next iSWAP, so a back-to-back calibration
+        is off for any circuit with a 1Q gate between iSWAPs; with a spacing of
+        about one single-qubit slot the RPE sum approaches that of isolated
+        iSWAPs.
 
         Parameters
         ----------
@@ -214,8 +214,7 @@ class IswapStarkNodes(NodeBase):
         repetitions : int, optional
             Shots per point (default 200).
         warmup_iswaps : int, optional
-            Passed to ``iswap_RPE_theta_sum`` (default 0; the rate did not
-            depend on it).
+            Passed to ``iswap_RPE_theta_sum`` (default 0).
         iswap_spacing : float, optional
             Idle between consecutive iSWAPs in seconds (default 116e-9). Set
             0 only to calibrate for back-to-back iSWAPs.
@@ -295,11 +294,11 @@ class IswapStarkNodes(NodeBase):
         * Difference: ``iswap_RPE_f`` closed with X90 and with Y90. The
           correction to the difference is ``psi``.
 
-        Both sign conventions were measured on 2026-10-02 with +/-20 deg
-        offsets (slopes -1.04 and -1.01). Compared with the bracket nodes this
-        needs no offsets, so a null near one side cannot make a fit fail, and
-        the one-time phase ``phi0`` comes out for free (it was ~25 deg with
-        back-to-back iSWAPs and ~0-8 deg with spaced ones).
+        Both sign conventions can be checked by applying known +/- offsets to
+        the edge (the reading follows them with slope -1). Compared with the
+        bracket nodes this needs no offsets, so a null near one side cannot make
+        a fit fail, and the one-time phase ``phi0`` comes out for free (larger
+        with back-to-back iSWAPs than with spaced ones).
 
         Parameters
         ----------
@@ -371,13 +370,12 @@ class IswapStarkNodes(NodeBase):
         is close to 0 or 180 deg -- is retried once with 1.6x its offset.
         This is the orchestration layer; the nodes themselves never retry.
 
-        The tolerances differ because the two halves repeat differently
-        (2026-10-02, 15 deg difference offset): successive sum brackets agree
-        to <1 deg, while successive difference brackets scatter by ~+/-4 deg
-        with alternating sign (-3.35, +5.47, -3.24; fit errors ~1 deg) and a
-        net change of only -1.1 deg. A difference tolerance below ~5 deg
-        just chases that scatter. The sum drifts by ~5-10 deg over ten
-        minutes, so recalibrate it shortly before the runs that need it.
+        The tolerances differ because the two halves repeat differently:
+        successive sum brackets agree closely, while successive difference
+        brackets scatter by several degrees with alternating sign (well above
+        their fit errors) and little net change, so a difference tolerance
+        below that scatter just chases it. The sum drifts over minutes, so
+        recalibrate it shortly before the runs that need it.
 
         Returns
         -------

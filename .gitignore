@@ -5,3 +5,7 @@ build/
 dist/
 .ipynb_checkpoints/
 *.bak*
+
+# assembler scratch files of the qblox_instruments dummy transport (dry-run tests)
+tmp.hex
+tmp.q1asm

@@ -1,4 +1,4 @@
-"""Calibration nodes extracted from the SNL315 notebook.
+"""Calibration nodes extracted from the lab calibration notebook.
 
 Each measurement/calibration routine ("node") is a method of
 :class:`CalibrationNodes`. The shared runtime instruments

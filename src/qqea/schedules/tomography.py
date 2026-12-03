@@ -1,4 +1,8 @@
-"""State and process tomography schedules."""
+"""State and process tomography schedules.
+
+Every block starts with ``_block_reset`` and ends with ``_block_measure`` (passive or active reset, see
+``settings.ACTIVE_RESET``); the run functions compile and execute through ``_run_block_schedule``.
+"""
 
 from __future__ import annotations
 
@@ -9,19 +13,29 @@ import numpy as np
 from quantify_scheduler import Schedule
 from quantify_scheduler.backends.qblox.constants import MIN_TIME_BETWEEN_OPERATIONS
 from quantify_scheduler.operations import (
+    X90,
+    Y90,
     IdlePulse,
     MarkerPulse,
-    Reset,
     ResetClockPhase,
+    Rxy,
     Rz,
+    X,
+    Y,
 )
 
-from qqea.schedules import gates as _gates
-from qqea.schedules import phase as _phase
+from qqea.schedules import settings
+from qqea.schedules.active_reset_blocks import (
+    _block_measure,
+    _block_reset,
+    _block_schedule_end,
+    _run_block_schedule,
+)
 from qqea.schedules.clifford.clifford_group import (
     TwoQubitClifford,
 )
 from qqea.schedules.gates import index_to_operation
+from qqea.schedules.tomo_design import TomoDesign
 from qqea.schedules.phase import (
     _ac_stark_phases,
     _detuning_residual,
@@ -29,7 +43,6 @@ from qqea.schedules.phase import (
     _iswap_rz_corrections,
     compute_iswap_t1,
 )
-from qqea.schedules.twpa import max_readout_duration, measure_with_twpa
 
 if TYPE_CHECKING:
     from quantify_scheduler.device_under_test.transmon_element import (
@@ -39,6 +52,7 @@ if TYPE_CHECKING:
 ######################################################################################################
 # Quantum State Tomography Schedule
 ######################################################################################################
+
 
 def _tomo_setup(qubit_specifier, operation_state_idx, warmup_iswaps=0, warmup_gap=0.0,
                 warmup_duration=None):
@@ -74,7 +88,6 @@ def _tomo_setup(qubit_specifier, operation_state_idx, warmup_iswaps=0, warmup_ga
     if n == 1 and warmup_iswaps:
         raise ValueError("warmup_iswaps requires two qubits.")
 
-    readout_duration = max_readout_duration(qubits)
     # two-qubit RB needs buffer time for phase corrections on drive lines
     operation_buffer_time = [0.0, MIN_TIME_BETWEEN_OPERATIONS * 4e-9][n - 1]
 
@@ -102,7 +115,6 @@ def _tomo_setup(qubit_specifier, operation_state_idx, warmup_iswaps=0, warmup_ga
         "qubits": qubits,
         "qubit_names": qubit_names,
         "n": n,
-        "readout_duration": readout_duration,
         "operation_buffer_time": operation_buffer_time,
         "single_qubit_block": single_qubit_block,
         "tomo_sequence": tomo_sequence,
@@ -154,7 +166,7 @@ def _tomo_build(cfg, operation_state_idx, acq_protocol, bin_mode, repetitions,
     )
 
     for acq_idx, tomo_idx in enumerate(cfg["tomo_sequence"]):
-        qubit_reset = sched.add(Reset(*qubit_names))
+        qubit_reset = _block_reset(sched, cfg, acq_idx, bin_mode)
         for qubit_name in qubit_names:
             sched.add(ResetClockPhase(clock=f"{qubit_name}.01"), ref_op=qubit_reset, ref_pt="end")
 
@@ -162,11 +174,11 @@ def _tomo_build(cfg, operation_state_idx, acq_protocol, bin_mode, repetitions,
             if cfg["warmup_duration"] is None:
                 sched.add(index_to_operation(qubit_names, operation_buffer_time, clifford_gate_idx=5760))
             else:
-                # same placement as the iSWAP in index_to_operation: RF lands 26 ns after
+                # same placement as the iSWAP in index_to_operation: RF lands ISWAP_LEAD after
                 # the previous operation, followed by the RF-off wait
                 sched.add(MarkerPulse(duration=cfg["warmup_duration"], port="snail:switch"),
-                          rel_time=26e-9 - _gates.iSWAP_DELAY)
-                sched.add(IdlePulse(duration=_gates.iSWAP_DELAY + _gates.ISWAP_SETTLE))
+                          rel_time=settings.ISWAP_LEAD - settings.pump_latency())
+                sched.add(IdlePulse(duration=settings.pump_latency() + settings.ISWAP_SETTLE))
         if cfg["warmup_gap"] > 0:
             sched.add(IdlePulse(duration=cfg["warmup_gap"]))
 
@@ -187,16 +199,10 @@ def _tomo_build(cfg, operation_state_idx, acq_protocol, bin_mode, repetitions,
         if gate_sched is not None:
             sched.add(gate_sched)
 
-        measure_with_twpa(
-            sched,
-            *qubit_names,
-            readout_duration=cfg["readout_duration"],
-            acq_index=acq_idx,
-            acq_protocol=acq_protocol,
-            bin_mode=bin_mode,
-        )
+        ro_pulse = _block_measure(sched, qubit_names, acq_idx, acq_protocol, bin_mode)
 
     sched.add(IdlePulse(duration=4e-9))
+    _block_schedule_end(sched, cfg, bin_mode)
     return sched
 
 
@@ -357,6 +363,10 @@ def tomography_schedule(
     cfg = _tomo_setup(qubit_specifier, operation_state_idx, warmup_iswaps, warmup_gap, warmup_duration)
 
     expected = cfg["n_iswap_total"]
+    if correction_phase is not None and len(correction_phase) == 0 and expected == 0:
+        # the empty array *_pre_build returns for a schedule without iSWAP: nothing to correct, the same as None
+        # (the lab utils.py raised StopIteration here)
+        correction_phase = None
     if correction_phase is not None:
         correction_phase = list(correction_phase)
         if len(correction_phase) != expected:
@@ -377,21 +387,64 @@ def tomography_schedule(
                         repetitions, iswap_phases=correction_phase,
                         pad_identity=pad_identity)
 
-    compiler = SerialCompiler(name="compiler")
-    compiled_schedule = compiler.compile(schedule=sched, config=quantum_device.generate_compilation_config())
-
-    instrument_coordinator.prepare(compiled_schedule)
-    instrument_coordinator.start()
-    instrument_coordinator.wait_done(timeout_sec=60)
-
-    return instrument_coordinator.retrieve_acquisition()
+    return _run_block_schedule(sched, cfg, len(cfg["tomo_sequence"]), instrument_coordinator, quantum_device, timeout=60)
 
 
 ######################################################################################################
 # Quantum Process Tomography Schedule
 ######################################################################################################
 
-def _qpt_setup(qubit_specifier, operation_state_idx, experiment_list, identity_reference):
+def _rotation_op(qubit, theta, phi):
+    """One tomography rotation ``Rxy(theta, phi)`` (degrees) on ``qubit``; ``None`` for the identity.
+
+    The rotations of the legacy Clifford set are returned as the very operations ``index_to_operation`` plays for them
+    (``X``, ``X90``, ``Y90``, ``Y`` and ``Rxy(phi, theta=-90)``), so a design made of the cardinal set builds exactly
+    the legacy schedule; any other angle is a plain ``Rxy`` (amplitude ``amp180 * theta / 180``, DRAG scaled with it).
+    """
+    t, p = float(theta), float(phi) % 360.0
+    if t == 0.0:
+        return None
+    named = {(180.0, 0.0): X, (90.0, 0.0): X90, (90.0, 90.0): Y90, (180.0, 90.0): Y}
+    if (t, p) in named:
+        return named[(t, p)](qubit)
+    if t == -90.0 and p in (0.0, 90.0):
+        return Rxy(qubit=qubit, phi=p, theta=-90.0)
+    return Rxy(qubit=qubit, theta=t, phi=p)
+
+
+def _direct_rotation(qubit_names, operation_buffer_time, angles, idle_duration=None):
+    """Schedule of one tomography layer from explicit per-qubit angles, timed like ``index_to_operation``.
+
+    Each qubit's rotation sits in its own sub-schedule (leading ``operation_buffer_time``), the second qubit's starting
+    with the first one's, exactly as ``index_to_operation`` lays out a two-qubit Clifford made of single-qubit gates.
+    An all-identity layer becomes ``IdlePulse(idle_duration)`` (or ``None`` without padding).
+    """
+    gate_sched = Schedule()
+    ref_op = gate_sched.add(IdlePulse(0.0))
+    first = ref_op
+    added = False
+    for k, (qubit, (theta, phi)) in enumerate(zip(qubit_names, angles)):
+        op = _rotation_op(qubit, theta, phi)
+        if op is None:
+            continue
+        subsched = Schedule()
+        subsched.add(IdlePulse(0.0))
+        subsched.add(op, rel_time=operation_buffer_time)
+        if k == 0:
+            first = gate_sched.add(subsched, ref_op=ref_op)
+        else:
+            gate_sched.add(subsched, ref_op=first, ref_pt="start")
+        added = True
+    if not added:
+        if idle_duration is None:
+            return None
+        idle_sched = Schedule()
+        idle_sched.add(IdlePulse(duration=idle_duration))
+        return idle_sched
+    return gate_sched
+
+
+def _qpt_setup(qubit_specifier, operation_state_idx, experiment_list, identity_reference, design=None):
     """
     Shared argument parsing for ``process_tomography_pre_build`` and
     ``process_tomography_schedule``.
@@ -399,6 +452,9 @@ def _qpt_setup(qubit_specifier, operation_state_idx, experiment_list, identity_r
     Both must derive the schedule's structure identically, otherwise a
     pre-computed correction list would not line up with the gates it is
     consumed against.
+
+    With a ``design`` (:class:`~qqea.schedules.tomo_design.TomoDesign`) the experiment index runs over that design's
+    settings (``prep_idx * n_meas_settings + meas_idx``) instead of the 6-rotation Clifford set.
     """
     if hasattr(qubit_specifier, "name"):
         qubits = [qubit_specifier]
@@ -411,7 +467,6 @@ def _qpt_setup(qubit_specifier, operation_state_idx, experiment_list, identity_r
     if n not in (1, 2):
         raise ValueError("Only single and two-qubit tomography supported.")
 
-    readout_duration = max_readout_duration(qubits)
     # two-qubit RB needs buffer time for phase corrections on drive lines
     operation_buffer_time = [0.0, MIN_TIME_BETWEEN_OPERATIONS * 4e-9][n - 1]
 
@@ -432,9 +487,17 @@ def _qpt_setup(qubit_specifier, operation_state_idx, experiment_list, identity_r
             16, 88, 520, 376, 328, 400
         ]
 
+    if design is not None:
+        if design.n_qubits != n:
+            raise ValueError(f"design has {design.n_qubits} rotation lists for {n} qubit(s).")
+        if (design.reference == "interleaved") != bool(identity_reference):
+            raise ValueError(f"design.reference={design.reference!r} but identity_reference={identity_reference}.")
+
     # Materialised because the schedule may be built more than once -- a bare
     # iterator would be exhausted by the first pass.
     experiment_list = np.asarray(experiment_list)
+    if design is not None and experiment_list.size and (experiment_list.min() < 0 or experiment_list.max() >= design.n_settings):
+        raise ValueError(f"experiment index out of range for a design with {design.n_settings} settings.")
     if identity_reference:
         experiment_list = np.repeat(experiment_list, 2)
 
@@ -459,7 +522,6 @@ def _qpt_setup(qubit_specifier, operation_state_idx, experiment_list, identity_r
         "qubits": qubits,
         "qubit_names": qubit_names,
         "n": n,
-        "readout_duration": readout_duration,
         "operation_buffer_time": operation_buffer_time,
         "tomo_sequence": tomo_sequence,
         "single_qubit_block": single_qubit_block,
@@ -467,6 +529,7 @@ def _qpt_setup(qubit_specifier, operation_state_idx, experiment_list, identity_r
         "n_iswap_per_op": n_iswap_per_op,
         "n_op_blocks": n_op_blocks,
         "n_iswap_total": n_op_blocks * n_iswap_per_op,
+        "design": design,
     }
 
 
@@ -488,6 +551,7 @@ def _qpt_build(cfg, operation_state_idx, identity_reference, acq_protocol,
     tomo_sequence = cfg["tomo_sequence"]
     operation_buffer_time = cfg["operation_buffer_time"]
     single_qubit_block = cfg["single_qubit_block"]
+    design = cfg.get("design")
 
     def _add_rotation(sched, clifford_idx):
         """Add one tomography rotation, padding a pure identity to match."""
@@ -500,6 +564,13 @@ def _qpt_build(cfg, operation_state_idx, identity_reference, acq_protocol,
         if rotation is not None:
             sched.add(rotation)
 
+    def _add_design_rotation(sched, angles):
+        """The same for an explicit design layer (equal length for every setting, so every iSWAP gets the same t)."""
+        rotation = _direct_rotation(qubit_names, operation_buffer_time, angles,
+                                    idle_duration=single_qubit_block if pad_identity else None)
+        if rotation is not None:
+            sched.add(rotation)
+
     phase_iter = iter(iswap_phases) if iswap_phases is not None else None
     sched = Schedule(
         "QPT idx " + str(operation_state_idx) + " on " + " and ".join(qubit_names),
@@ -507,14 +578,20 @@ def _qpt_build(cfg, operation_state_idx, identity_reference, acq_protocol,
     )
 
     for acq_idx, experiment_idx in enumerate(cfg["experiment_list"]):
-        prep_idx = experiment_idx // len(tomo_sequence)
-        meas_idx = experiment_idx % len(tomo_sequence)
+        if design is None:
+            prep_idx = experiment_idx // len(tomo_sequence)
+            meas_idx = experiment_idx % len(tomo_sequence)
+        else:
+            prep_idx, meas_idx = design.split(experiment_idx)
 
-        qubit_reset = sched.add(Reset(*qubit_names))
+        qubit_reset = _block_reset(sched, cfg, acq_idx, bin_mode)
         for qubit_name in qubit_names:
             sched.add(ResetClockPhase(clock=f"{qubit_name}.01"), ref_op=qubit_reset, ref_pt="end")
 
-        _add_rotation(sched, tomo_sequence[prep_idx])
+        if design is None:
+            _add_rotation(sched, tomo_sequence[prep_idx])
+        else:
+            _add_design_rotation(sched, design.prep_angles(prep_idx))
 
         if not identity_reference or acq_idx % 2 == 0:
             operation_sched = index_to_operation(qubit_names, operation_buffer_time, operation_state_idx)
@@ -525,18 +602,15 @@ def _qpt_build(cfg, operation_state_idx, identity_reference, acq_protocol,
                     sched.add(Rz(qubit=qubit_names[0], theta=theta_q0))
                     sched.add(Rz(qubit=qubit_names[1], theta=theta_q1))
 
-        _add_rotation(sched, tomo_sequence[meas_idx])
+        if design is None:
+            _add_rotation(sched, tomo_sequence[meas_idx])
+        else:
+            _add_design_rotation(sched, design.meas_angles(meas_idx))
 
-        measure_with_twpa(
-            sched,
-            *qubit_names,
-            readout_duration=cfg["readout_duration"],
-            acq_index=acq_idx,
-            acq_protocol=acq_protocol,
-            bin_mode=bin_mode,
-        )
+        ro_pulse = _block_measure(sched, qubit_names, acq_idx, acq_protocol, bin_mode)
 
     sched.add(IdlePulse(duration=4e-9))
+    _block_schedule_end(sched, cfg, bin_mode)
     return sched
 
 
@@ -550,6 +624,7 @@ def process_tomography_pre_build(
     acq_protocol: Literal['SSBIntegrationComplex', 'ThresholdedAcquisition'] | str = 'ThresholdedAcquisition',
     bin_mode: Literal['average', 'append'] | str = 'append',
     pad_identity: bool = True,
+    design: TomoDesign | None = None,
 ) -> np.ndarray:
     """
     Compute the iSWAP ``Rz`` corrections for a tomography experiment list
@@ -584,7 +659,7 @@ def process_tomography_pre_build(
     the iSWAP edge's pump frequency, so it goes stale when either is
     recalibrated -- re-run this after retuning.
     """
-    cfg = _qpt_setup(qubit_specifier, operation_state_idx, experiment_list, identity_reference)
+    cfg = _qpt_setup(qubit_specifier, operation_state_idx, experiment_list, identity_reference, design=design)
 
     if cfg["n"] != 2 or cfg["n_iswap_per_op"] == 0:
         return np.empty((0, 2))
@@ -630,10 +705,16 @@ def process_tomography_schedule(
     quantum_device=None,
     correction_phase: np.ndarray | None = None,
     pad_identity: bool = True,
+    design: TomoDesign | None = None,
 ):
     """
     Run process tomography for the gate ``operation_state_idx`` and return the
     raw acquisition.
+
+    ``design`` (:class:`~qqea.schedules.tomo_design.TomoDesign`, optional) replaces the 6-rotation Clifford set by
+    explicit per-qubit rotation lists; ``experiment_list`` then indexes that design's settings, and the returned
+    dataset carries the design as the JSON attribute ``tomo_design``. Without it the legacy schedule and dataset are
+    built unchanged (no attribute; analysis maps such datasets to the legacy cardinal6 design).
 
     This compiles and executes internally, so both ``quantum_device`` and
     ``instrument_coordinator`` must be supplied.
@@ -678,9 +759,13 @@ def process_tomography_schedule(
             "(pass instrument_coordinator=... )."
         )
 
-    cfg = _qpt_setup(qubit_specifier, operation_state_idx, experiment_list, identity_reference)
+    cfg = _qpt_setup(qubit_specifier, operation_state_idx, experiment_list, identity_reference, design=design)
 
     expected = cfg["n_iswap_total"]
+    if correction_phase is not None and len(correction_phase) == 0 and expected == 0:
+        # the empty array *_pre_build returns for a schedule without iSWAP: nothing to correct, the same as None
+        # (the lab utils.py raised StopIteration here)
+        correction_phase = None
     if correction_phase is not None:
         correction_phase = list(correction_phase)
         if len(correction_phase) != expected:
@@ -693,17 +778,17 @@ def process_tomography_schedule(
             )
     elif expected:
         # Without correction_phase the gate carries neither the AC-Stark phases nor the
-        # detuning-residual frame tracking (2026-10-06: an uncorrected QPT showed
-        # theta_sum ~28 deg and an arbitrary theta_d ~65 deg after a nulling calibration).
+        # detuning-residual frame tracking (an uncorrected QPT shows a large theta_sum and
+        # an arbitrary theta_d even right after a nulling calibration).
         # Only the idle reference -- the same schedule with the pump off -- may run without it.
         pump_amp = _iswap_pump_amp(cfg["qubits"], quantum_device)
-        if pump_amp > _phase.PUMP_OFF_DBM:
+        if pump_amp > settings.PUMP_OFF_DBM:
             raise ValueError(
                 f"Schedule contains {expected} iSWAP(s) but correction_phase is None, so the "
                 "gate would run without the AC-Stark and detuning-residual virtual-Z corrections. "
                 "Pass correction_phase from process_tomography_pre_build(). Only an idle "
                 "reference with the pump off may run uncorrected: set the edge's "
-                f"iswap.pulse_amp <= {_phase.PUMP_OFF_DBM:g} dBm (and the generator to match; it is "
+                f"iswap.pulse_amp <= {settings.PUMP_OFF_DBM:g} dBm (and the generator to match; it is "
                 f"{pump_amp:g} dBm now)."
             )
         print(
@@ -715,11 +800,7 @@ def process_tomography_schedule(
                        bin_mode, repetitions, iswap_phases=correction_phase,
                        pad_identity=pad_identity)
 
-    compiler = SerialCompiler(name="compiler")
-    compiled_schedule = compiler.compile(schedule=sched, config=quantum_device.generate_compilation_config())
-
-    instrument_coordinator.prepare(compiled_schedule)
-    instrument_coordinator.start()
-    instrument_coordinator.wait_done(timeout_sec=300)
-
-    return instrument_coordinator.retrieve_acquisition()
+    data = _run_block_schedule(sched, cfg, len(cfg["experiment_list"]), instrument_coordinator, quantum_device, timeout=300)
+    if design is not None and hasattr(data, "attrs"):
+        data.attrs["tomo_design"] = design.record(cfg["qubit_names"], kind="qpt")
+    return data

@@ -1,8 +1,7 @@
 # iSWAP phase compensation in `iswap_RPE_f`
 
 Record of the virtual-Z phase tracking implemented for the SNAIL-mediated
-iSWAP gate, following section 4.3.2 of P. Lu's dissertation
-(`43554_PLu_Final_Dissertation_v2.pdf`).
+iSWAP gate, following section 4.3.2 of P. Lu's dissertation.
 
 Implementation: [`utils.py`](utils.py) — `iswap_RPE_f`, `iswap_RPE_d`,
 `process_tomography_schedule` / `process_tomography_pre_build`, and the shared
@@ -106,13 +105,14 @@ part 2's correction across each iSWAP.
 
 ### Part 2 is the term that does the work
 
-`Delta - Delta_tilde` is a **small residual** (~100 kHz to ~1 MHz), *not* the
-full ~260 MHz bare detuning. The pump tone imprints `Delta_tilde * t` on the
-transferred excitation for free, cancelling almost all of the drift by itself.
+`Delta - Delta_tilde` is a **small residual**, *not* the full bare detuning.
+The pump tone imprints `Delta_tilde * t` on the transferred excitation for
+free, cancelling almost all of the drift by itself.
 
 An earlier version of this code used the full `360 * (f_q0 - f_q1) * delta_t`,
-which over-corrected by a factor of ~300 and was hypersensitive to timing
-(93 degrees of error per nanosecond).
+which over-corrected by the ratio of the bare detuning to the residual and was
+hypersensitive to timing (`360 deg x |f_q0 - f_q1|` of error per unit of
+timing error).
 
 ### Part 4 is handled in hardware
 
@@ -141,7 +141,7 @@ timing remains valid in pass 2.
 **Because the times come from the compiled table, `wait_time` (and any other
 timing change) is compensated automatically** — no hardcoded gate durations.
 
-**Reference point is `ResetClockPhase`, not `Reset`.** `Reset` has a ~250 us
+**Reference point is `ResetClockPhase`, not `Reset`.** `Reset` has a long
 thermalization duration and `ResetClockPhase` is scheduled at its *end*
 (`ref_pt="end"`). Using `Reset`'s own start-time `abs_time` incorrectly folded
 that entire thermalization wait into `t`.
@@ -166,9 +166,9 @@ itself is a hardware artifact.
 Using the raw marker edge breaks down once `iSWAP_DELAY` exceeds whatever sits
 between the reset and the gate: the marker then fires *before* its own block's
 `ResetClockPhase`, the gate is anchored to the previous block, and `t` picks up
-a whole `Reset`. This showed up in process tomography as corrections of
-~72000 deg on identity-prep blocks (`t` = a full 253 us block period) while
-normal blocks read ~8 deg.
+a whole `Reset`. In process tomography this shows up as huge corrections on
+the affected blocks (`t` = a full block period) next to small ones on normal
+blocks.
 
 **`t` is measured from the phase reset, not as the gap since the previous
 iSWAP.** The mismatch is a frame offset set by *total elapsed phase*, not a
@@ -242,47 +242,22 @@ ever changes.
 
 ## Validation
 
-Two independent routes to `Delta - Delta_tilde`, using measured values:
+Two independent routes to `Delta - Delta_tilde` can be compared:
 
-```
-f01 qubit1      = 4 507 760 421.045625 Hz
-f01 qubit2      = 4 765 653 542.069289 Hz
-pulse_frequency =   258 688 310        Hz   (iSWAP edge config)
-Delta           =      -257.893121 MHz
-```
+- computed from the qubits' calibrated f01 and the iSWAP edge's
+  `pulse_frequency`, as the code does;
+- a per-gate phase tuned by hand until the RPE looks right, converted with
+  `360 * (Delta - Delta_tilde) * spacing` (mod 180) at the iSWAP spacing.
 
-Measured iSWAP times from the compiled timing table (ns), `iswap_RPE_f`:
-
-```
-[264, 906, 1548, 2190, ... , 18882]   ->  uniform 642 ns spacing
-```
-
-These are self-consistent with the schedule layout, which pins both gate
-durations from two independent numbers:
-
-```
-t_first = 2 x (16 + D) + 2 x 32 = 264   ->  D = 100 ns  (single-qubit gate)
-spacing = (G + 32) + (16 + D)   = 642   ->  G = 494 ns  (iSWAP)
-```
-
-| Source | `Delta - Delta_tilde` |
-|---|---|
-| hand-tuned 4.00 deg/gate (+180) | 794.885 kHz |
-| computed from f01 + edge `pulse_frequency` | 795.189 kHz |
-| **difference** | **304 Hz (0.04%)** |
-
-A phase tuned by eye until the RPE looked right agrees to four significant
-figures with a number derived from calibrated frequencies, the gate's own
-configured pump frequency, and a compiled timing table.
-
-That comparison was made at the earlier 643 ns spacing. At the current 642 ns
-the model gives `183.784 deg` per spacing, i.e. `3.784 deg` mod 180.
+The iSWAP times from the compiled timing table (`iswap_RPE_f`) should be
+uniformly spaced and self-consistent with the schedule layout: the first time
+and the spacing pin the single-qubit gate and iSWAP durations from two
+independent numbers.
 
 ### The 180 degree offset
 
-Model gives `184.070 deg` per 643 ns spacing; the hand-tuned value was
-`-4.00 deg`. The difference is exactly 180 degrees, which is the measurement's
-own degeneracy.
+The model and a hand-tuned value can differ by exactly 180 degrees per
+spacing, which is the measurement's own degeneracy.
 
 That offset is almost certainly the iSWAP's intrinsic `i` factor —
 eq. 53's off-diagonals are `i * sin(g_eff * t) * e^{+-i phi_s}`, and only
@@ -326,9 +301,8 @@ print(compute_iswap_t1(sched, quantum_device))
 ### Process tomography
 
 `process_tomography_schedule` compiles and runs internally, so computing the
-correction inline would double the compile cost of every run (measured: 62 s
-vs 33 s). The correction is therefore computed once by a separate call and
-passed in:
+correction inline would double the compile cost of every run. The correction
+is therefore computed once by a separate call and passed in:
 
 ```python
 correction_phase = process_tomography_pre_build(
@@ -348,15 +322,14 @@ a warning rather than failing silently.
 
 ---
 
-## Caveats
+## Limitations
 
-**f01 reproducibility limits the accuracy.** qubit1's f01 was observed to move
-169 kHz between two readings in a single calibration run, and spans
-4.50776–4.51036 GHz across runs. The residual is a small difference of two
-~4.6 GHz numbers, so the optimum drifts by roughly that much between
-calibrations. Since the code recomputes from `clock_freqs.f01()` and the edge
-config on every call, it tracks automatically — but a hardcoded residual would
-go stale.
+**f01 reproducibility limits the accuracy.** A qubit's f01 can move between
+two readings in a single calibration run, and further between runs. The
+residual is a small difference of two GHz-scale numbers, so the optimum
+drifts by as much as f01 does between calibrations. Since the code recomputes
+from `clock_freqs.f01()` and the edge config on every call, it tracks
+automatically — but a hardcoded residual would go stale.
 
 If a residual per-gate offset ever appears, its *sign pattern* identifies the
 cause. A uniform timing-reference error and a `pump_phase` error both flip

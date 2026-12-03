@@ -12,8 +12,8 @@ if TYPE_CHECKING:
 class HP83732B(VisaInstrument):
     """
     QCoDeS driver for the HP 83732B synthesized signal generator (HP is now
-    Keysight, formerly Agilent). In the SNL315 setup it is the TWPA pump, with
-    its output gated by the cluster's marker through external pulse modulation.
+    Keysight, formerly Agilent). Here it is the TWPA pump, with its output
+    gated by the cluster's marker through external pulse modulation.
 
     ``status`` switches the RF output; ``rf_output`` is the same parameter
     under the name some notebook cells use, and ``on()``/``off()`` are

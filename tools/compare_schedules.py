@@ -78,7 +78,7 @@ EDGE_PARAMS = {
 
 
 def _edge_class():
-    """The package's iSWAP edge, or the SNL315 notebook version for a baseline that predates it."""
+    """The package's iSWAP edge, or the lab notebook version for a baseline that predates it."""
     try:
         from qqea.schedules.edges import CompositeiSWAPEdge
 

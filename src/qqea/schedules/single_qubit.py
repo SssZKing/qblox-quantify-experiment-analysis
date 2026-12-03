@@ -41,25 +41,19 @@ if TYPE_CHECKING:
 
 STARK_LEAD = 10e-6  # Stark tone turns on this long before the end of Reset
 
-# e-f guassian pulse
-# E2F_DURATION=400e-9
-# E2F_G_AMP=0.22474349565127685
-
-# e-f guassian pulse Q1
+# e-f Gaussian pulse of the e-f builders: default duration, and the amplitude, which is a device calibration (no default
+# here: pass ``e2f_amp`` or set ``E2F_G_AMP`` on this module from the device setup)
 E2F_DURATION = 400e-9
-E2F_G_AMP = 0.28971234624362635
+E2F_G_AMP = None
 
-# e-f guassian pulse Q2
-# E2F_DURATION = 200e-9
-# E2F_G_AMP = 0.38808960669708015
-
-# # e-f square pulse
-# E2F_DURATION=400e-9
-# E2F_G_AMP=0.07048438715164222
-
-def _e2f_pulse(amp: float | None, duration: float | None) -> tuple[float, float]:
-    """e-f Gaussian pulse amplitude and duration, defaulting to E2F_G_AMP and E2F_DURATION."""
-    return (E2F_G_AMP if amp is None else amp, E2F_DURATION if duration is None else duration)
+def _e2f_pulse(amp: float | None, duration: float | None, needed: bool = True) -> tuple[float | None, float]:
+    """e-f Gaussian pulse amplitude and duration, defaulting to E2F_G_AMP and E2F_DURATION. Raises if no amplitude is
+    set and the schedule plays the e-f pulse (``needed``); a schedule without it gets ``None``."""
+    amp = E2F_G_AMP if amp is None else amp
+    if amp is None and needed:
+        raise ValueError("e-f pulse amplitude not set: pass e2f_amp=... or set qqea.schedules.single_qubit.E2F_G_AMP "
+                         "from the device calibration")
+    return amp, (E2F_DURATION if duration is None else duration)
 
 
 def _broadcast_amp_duration(amp, duration) -> tuple[np.ndarray, np.ndarray]:
@@ -1145,7 +1139,8 @@ def readout_calibration_sched(
     e2f_amp: float | None = None,
     e2f_duration: float | None = None,
 ) -> Schedule:
-    e2f_amp, e2f_duration = _e2f_pulse(e2f_amp, e2f_duration)
+    prepared_states = list(prepared_states)
+    e2f_amp, e2f_duration = _e2f_pulse(e2f_amp, e2f_duration, needed=2 in prepared_states)
 
     readout_duration = qubit.measure.pulse_duration()
     qubit = qubit.name
@@ -1543,7 +1538,7 @@ def f_state_t1(
     e2f_amp: float | None = None,
     e2f_duration: float | None = None,
 ) -> Schedule:
-    e2f_amp, e2f_duration = _e2f_pulse(e2f_amp, e2f_duration)
+    e2f_amp, e2f_duration = _e2f_pulse(e2f_amp, e2f_duration, needed=bool(np.any(np.asarray(case) == 2)))
     
     readout_duration = qubit.measure.pulse_duration()
     qubit = qubit.name
@@ -1612,7 +1607,8 @@ def multiplex_IQ(
     e2f_amp: float | None = None,
     e2f_duration: float | None = None,
 ) -> Schedule:
-    e2f_amp, e2f_duration = _e2f_pulse(e2f_amp, e2f_duration)
+    prepared_states = list(prepared_states)
+    e2f_amp, e2f_duration = _e2f_pulse(e2f_amp, e2f_duration, needed=2 in prepared_states)
 
     readout_duration = qubit.measure.pulse_duration()
     acquisition_delay = qubit.measure.acq_delay()
@@ -1699,7 +1695,8 @@ def RO_raw_trace(
     e2f_amp: float | None = None,
     e2f_duration: float | None = None,
 ) -> Schedule:
-    e2f_amp, e2f_duration = _e2f_pulse(e2f_amp, e2f_duration)
+    prepared_states = list(prepared_states)
+    e2f_amp, e2f_duration = _e2f_pulse(e2f_amp, e2f_duration, needed=2 in prepared_states)
 
     readout_duration = qubit.measure.pulse_duration()
     acquisition_delay = qubit.measure.acq_delay()
