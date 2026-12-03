@@ -42,6 +42,7 @@ src/qqea/
         rb.py                     rb_simple_fit and RBAnalysis
         models.py                 extra lmfit models (beating decay, multi-Lorentzian, iSWAP exchange)
         iswap_exchange.py         iSWAP population exchange in T1, Tphi, t_iSWAP; iSWAP gate-error budget
+        block_correlation.py      block-correlation Ramsey: SPAM-free PTM eigenvalue magnitudes of an idle block
         plotting.py, units.py, dataset_info.py, saving.py
         fits.py                   the old helpers namespace, re-exporting all of the above
     compat/                       old lab import paths on top of qqea
@@ -56,7 +57,12 @@ src/qqea/
             analysis.py           standard + context fit, design check, resolve_phi_zz (edge / model / auto target)
             composite.py          gauge-invariant k = 1 / 2 / 4 run composites, budget, population transfer
             context_split.py      first-vs-later extra error, first-pulse split by neighbouring qubit
-        qpt/                      readout-aware pooled + per-run QPT from npz runs (driver), summarize
+        qpt/                      process tomography
+            design.py             any rotation design (reads the `tomo_design` record), all outcomes; USC / w_opt / EBPT
+                                  linear maps, Eq. 15 fit, eigenvalue F, analyze(U_target=..., dress=...) for any target
+            mle.py                readout- and ZZ-aware MLE for designs
+            fidelity.py           command line: python -m qqea.tomography.qpt.fidelity
+            driver.py, analysis.py  legacy 36 x 36 P(00) runs (npz), readout-aware pooled + per-run MLE, summarize
         qst/                      state tomography after X90 + N iSWAPs (tomo_iswapN), MLE / fidelity helpers
         plotting.py               3D chi-matrix plots
         tomography.py             the old flat tomography_tools namespace
@@ -153,6 +159,11 @@ pip install -e . --no-deps
 
 The dependency versions in `pyproject.toml` are pinned to the ones in `qblox_env` (quantify-scheduler 0.23.1, quantify-core 0.9.1, qblox-instruments 0.16.0, qcodes 0.46.0, pygsti 0.9.14.3, qutip 5.0.2, numpy 1.26.4).
 
+## Versions
+
+Semantic versioning: `qqea.__version__` is the single source (`pyproject.toml` reads it). Changes per release are in
+[CHANGELOG.md](CHANGELOG.md); releases are tagged `vX.Y.Z` on `main`.
+
 ## License
 
 MIT, see [LICENSE](LICENSE). `qqea/schedules/clifford/` is adapted from [PycQED](https://github.com/DiCarloLab-Delft/PycQED_py3) and keeps its own MIT notice in `src/qqea/schedules/clifford/LICENSE.txt`.
@@ -167,24 +178,31 @@ from qqea.fitting.fits import t1_and_t2_fit
 from qqea.tomography import calculate_density_matrix, mle_chi_from_p00
 ```
 
+## Device data
+
+This repository holds code only: no device parameters, measured values, dataset ids, local paths or dated lab notes.
+Device values reach the code at run time (the quantum device, its elements and edges, and their snapshots), and the tests
+that need a real device or the lab's old modules find them through environment variables:
+
+| variable | used by | points to |
+| --- | --- | --- |
+| `QQEA_DEVICE_SNAPSHOT` | `tests/schedules` | a trimmed device snapshot (JSON) kept with the device |
+| `QQEA_LIVE_PACKAGES` | the live-equivalence tests | the folder of the lab's previous modules |
+| `QQEA_FORBIDDEN_WORDS` | `tests/test_package_hygiene.py` | `;`-separated device and user names that must not appear |
+
+Without them those tests are skipped. `tests/test_package_hygiene.py` also fails on local user paths and calendar dates
+in the sources.
+
 ## Tests
 
-```
-pip install pytest
-pytest
-```
-
-Run them in `qblox_dev` after `pip install -e . --no-deps` (they need qutip, scipy, xarray, and pyGSTi/quantify-core for the reference copy of the old modules).
-
-The old `Python-Packages` folder and the notebooks that put it on `sys.path` are not affected.
-
-## Tests
-
-In `qblox_dev` (never `qblox_env`):
+In `qblox_dev` (never `qblox_env`), after `pip install -e . --no-deps`:
 
 ```
 pip install pytest
 python -m pytest tests
 ```
+
+They need qutip, scipy, xarray, pyGSTi and quantify. The old `Python-Packages` folder and the notebooks that put it on
+`sys.path` are not affected.
 
 `tests/schedules/test_equivalence_live.py` builds every two-qubit schedule with the lab's live `Python-Packages` code and with qqea, compiles both against the same offline device (a device snapshot kept with the device, not in this repository: set `QQEA_DEVICE_SNAPSHOT` to its path; no instruments; without it these tests are skipped) and requires identical timing tables, Q1ASM programs, iSWAP times and Rz corrections. The live code's folder is given by `QQEA_LIVE_PACKAGES`; without it the test is skipped. Without installing the package: `PYTHONPATH=src python -m pytest tests/schedules`.

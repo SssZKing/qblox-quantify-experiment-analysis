@@ -1,4 +1,4 @@
-# Exact copy of the lab PC qblox_env (Windows, Python 3.9.18), exported 2026-10-09
+# Exact copy of the lab PC qblox_env (Windows, Python 3.9.18), exported
 # with `conda env export --no-builds`. Creates a separate env named qblox_dev and
 # installs this repo into it in editable mode; qblox_env itself is not touched:
 #     conda env create -f environment.yml
