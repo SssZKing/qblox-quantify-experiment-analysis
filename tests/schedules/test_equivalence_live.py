@@ -396,7 +396,7 @@ CASES = {
                                                                          quantum_device=d.qd))},
     "rpe_d_settle": {"knobs": {"ISWAP_SETTLE": 100e-9}, "build": lambda m, d, env: _with_t1(
         m, d, m.iswap_RPE_d([d.q1, d.q2], [2], 100e-9, quantum_device=d.qd))},
-    "dg645_marker_not_a_train": {"raises": True, "knobs": {"ISWAP_DG645": DG645}, "build": lambda m, d, env:
+    "dg645_marker_not_a_train": {"raises": True, "knobs": {"ISWAP_DG645": DG645, "iSWAP_DELAY": DG645["latency"]}, "build": lambda m, d, env:
                                  m.compute_iswap_t1(m.pump_probe_swap_schedule([d.q1, d.q2], [100e-9]), d.qd)},
     # schedule built with the default iSWAP_DELAY, times read with another: both checks of compute_iswap_t1
     "t1_negative": {"raises": True, "knobs": {"iSWAP_DELAY": 120e-9}, "build": lambda m, d, env:
@@ -434,13 +434,14 @@ CASES = {
     "gst": {"build": gst_case()},
     "gst_no_gap": {"knobs": {"ISWAP_CONSECUTIVE_GAP": 0.0}, "build": gst_case()},
     "gst_context": {"knobs": {"ISWAP_CONTEXT_PHASE": CONTEXT}, "build": gst_case()},
-    "gst_dg645": {"knobs": {"ISWAP_DG645": DG645, "ISWAP_LEAD": 16e-9}, "build": gst_case()},
-    "gst_dg645_context": {"knobs": {"ISWAP_DG645": DG645, "ISWAP_LEAD": 16e-9,
+    "gst_dg645": {"knobs": {"ISWAP_DG645": DG645, "ISWAP_LEAD": 16e-9, "iSWAP_DELAY": DG645["latency"]}, "build": gst_case()},
+    "gst_dg645_context": {"knobs": {"ISWAP_DG645": DG645, "ISWAP_LEAD": 16e-9, "iSWAP_DELAY": DG645["latency"],
                                     "ISWAP_CONTEXT_PHASE": {"max_gap": 60e-9, "train": [(17.0, 15.0)]}},
                           "build": gst_case()},
     "gst_uncorrected_warning": {"build": gst_case(correct=False)},
     "gst_ar_quantify": {"knobs": ar_quantify, "build": gst_case()},
     "gst_ar_q1asm_dg645": {"knobs": lambda d, env: {**ar_q1asm(d, env), "ISWAP_DG645": DG645, "ISWAP_LEAD": 16e-9,
+                                                    "iSWAP_DELAY": DG645["latency"],
                                                     "ISWAP_CONTEXT_PHASE": CONTEXT},
                            "build": gst_case()},
     "gst_wrong_correction_length": {"raises": True, "build": lambda m, d, env: m.GST_schedule(
@@ -491,14 +492,15 @@ def test_qpt_empty_correction_array_means_no_correction(live, qq, device):
 
 
 def test_dg645_marker_lands_iswap_lead_after_the_previous_op(qq, device):
-    """With the DG645 path on and iSWAP_DELAY left at its default, the pump RF (marker edge + DG645 latency) starts
-    exactly ISWAP_LEAD after the operation before the gate, and compute_iswap_t1 returns that time (one pump
-    latency for placement and RF times)."""
+    """With the DG645 path on, the pump RF (marker edge + iSWAP_DELAY, the one pump latency) starts exactly ISWAP_LEAD
+    after the operation before the gate, and compute_iswap_t1 returns that time (one pump latency for placement and
+    RF times)."""
     from qqea.schedules import settings
 
-    settings.ISWAP_DG645 = dg645(device)
+    settings.ISWAP_DG645 = {k: v for k, v in dg645(device).items() if k != "latency"}
     settings.ISWAP_LEAD = 16e-9
-    assert settings.iSWAP_DELAY != DG645["latency"] and settings.pump_latency() == DG645["latency"]
+    settings.iSWAP_DELAY = DG645["latency"]
+    assert settings.pump_latency() == DG645["latency"]
     sched = qq.iswap_RPE_f([device.q1, device.q2], [1], quantum_device=device.qd)
     table = compile_(sched, device.qd).timing_table.data.sort_values("abs_time")
     marker = table[table["port"] == "snail:switch"].iloc[0]

@@ -290,7 +290,7 @@ CASES = {
     "SNAIL_swap_dg645_sched-default-latency": dict(
         fn="SNAIL_swap_dg645_sched", kw=lambda d, src: dict(pump_duration=200e-9, qubit_specifier=[d.q1, d.q2],
                                                             qubit_e=d.q2),
-        knobs=lambda lv: {"ISWAP_DG645": {**DG645, "latency": lv.TS.DG645_PUMP_LATENCY}}),
+        knobs=lambda lv: {"ISWAP_DG645": {**DG645, "latency": lv.TS.DG645_PUMP_LATENCY}, "iSWAP_DELAY": lv.TS.DG645_PUMP_LATENCY}),
     "SNAIL_swap_dg645_timing_sched": dict(fn="SNAIL_swap_dg645_timing_sched", kw=lambda d, src: dict(
         probe_time=-100e-9, qubit_specifier=[d.q1, d.q2], qubit_e=d.q1)),
     "SNAIL_swap_dg645_timing_sched-late-probe": dict(fn="SNAIL_swap_dg645_timing_sched", kw=lambda d, src: dict(
@@ -376,7 +376,8 @@ def test_dg645_latency_defaults_to_the_pump_latency_setting(device):
         return -sched.schedulables["DG645 trigger"]["timing_constraints"][0]["rel_time"]
 
     assert lead() == settings.pump_latency() == settings.iSWAP_DELAY
-    settings.ISWAP_DG645 = {**DG645, "latency": 132e-9}
+    settings.iSWAP_DELAY = 132e-9
+    settings.ISWAP_DG645 = {k: v for k, v in DG645.items() if k != "latency"}
     assert lead() == settings.pump_latency() == 132e-9
     assert lead(dg_latency=100e-9) == 100e-9
 

@@ -21,11 +21,12 @@ import copy
 import sys
 import types
 
-# The iSWAP marker on snail:switch is issued this long before the pump RF is wanted (electrical delay of the pump path),
-# and compute_iswap_t1 adds it back to the marker edge to get the RF time. Used when ISWAP_DG645 is None; with the DG645
-# path the DG645 "latency" is the delay. Builders never read either directly: they call pump_latency(), so every
-# placement and every RF time uses the same value (separate values for the marker lead and the RF time would put the RF
-# late or early by their difference).
+# THE pump latency: snail:switch marker edge -> pump RF on the chip, for whichever pump path is wired (marker-gated
+# generator or DG645-gated switch). One constant for every path: set it when the path changes (and recalibrate it,
+# e.g. with a timing scan of a probe gate against the marker edge). The iSWAP marker is issued this long before the
+# pump RF is wanted, and compute_iswap_t1 adds it back to the marker edge to get the RF time. Builders never read it
+# directly: they call pump_latency(), so every placement and every RF time uses the same value (separate values for
+# the marker lead and the RF time would put the RF late or early by their difference).
 iSWAP_DELAY = 120e-9
 
 # Idle between the end of the previous operation and the pump RF of an iSWAP (the RF lands
@@ -75,9 +76,11 @@ PUMP_OFF_DBM = -60.0
 
 # DG645-gated pump (pump generator in CW, a fast switch driven by a DG645 output).
 # None = the old path: the Qblox marker itself gates the pump, one marker per iSWAP, iSWAP_DELAY early.
-# Otherwise a dict {"latency": s, "width": s, "gap": s}: the snail:switch marker only TRIGGERS the DG645,
-# which then plays a fixed train of k pulses (width, gap) starting `latency` after the marker edge
-# (including any start pad of the DG645 output). A train cannot be retriggered within its
+# Otherwise a dict {"width": s, "gap": s}: the snail:switch marker only TRIGGERS the DG645,
+# which then plays a fixed train of k pulses (width, gap) starting iSWAP_DELAY after the marker edge
+# (including any start pad of the DG645 output; iSWAP_DELAY is the one pump latency of every path). A "latency"
+# key is still accepted for old scripts, but only if it equals iSWAP_DELAY: pump_latency() raises otherwise, so
+# a stale second latency can never move the gate silently. A train cannot be retriggered within its
 # delay cycle, so consecutive Giswap layers (no single-qubit layer between) are merged into ONE marker of
 # the train length (k * width + (k - 1) * gap) and the DG645 must be configured with n = k for that
 # circuit (DG645.configure_pump_train / DG645PumpTrain) -- group circuits by gst_iswap_runs(). The Rz
@@ -165,13 +168,19 @@ _DEFAULTS = {name: copy.deepcopy(globals()[name]) for name in KNOBS}
 
 
 def pump_latency() -> float:
-    """Marker edge -> pump RF on chip (s) for the active pump path: ``ISWAP_DG645["latency"]`` when the DG645 path is on
-    (and the dict has a latency), else ``iSWAP_DELAY``. The single source for the marker lead, the idle that waits for
-    the RF to switch off, and the RF times of ``compute_iswap_t1``."""
-    dg = sys.modules[__name__].ISWAP_DG645
-    if dg and "latency" in dg:
-        return float(dg["latency"])
-    return float(sys.modules[__name__].iSWAP_DELAY)
+    """Marker edge -> pump RF on chip (s): ``iSWAP_DELAY``, the one pump latency of every pump path. The single source
+    for the marker lead, the idle that waits for the RF to switch off, and the RF times of ``compute_iswap_t1``.
+
+    Raises ``ValueError`` if ``ISWAP_DG645`` still carries a ``"latency"`` that differs from ``iSWAP_DELAY`` (two
+    latencies would put the gate at one of them silently; set ``iSWAP_DELAY`` and drop the key)."""
+    mod = sys.modules[__name__]
+    lat = float(mod.iSWAP_DELAY)
+    dg = mod.ISWAP_DG645
+    if dg and "latency" in dg and abs(float(dg["latency"]) - lat) > 1e-12:
+        raise ValueError("ISWAP_DG645['latency'] = %.1f ns differs from iSWAP_DELAY = %.1f ns: the pump latency is the one "
+                         "constant iSWAP_DELAY for every pump path; set iSWAP_DELAY and drop the 'latency' key"
+                         % (float(dg["latency"]) * 1e9, lat * 1e9))
+    return lat
 
 
 def defaults() -> dict:

@@ -2248,7 +2248,7 @@ def SNAIL_swap_dg645_sched(
     ``post_pump_wait`` after the pump ends. ``dg_latency`` must not exceed the duration of the preparation plus the
     buffer (the marker may overlap the preparation; with swap_type 'bSWAP' there is no preparation, so an idle after
     Reset anchors the gate). ``dg_latency`` defaults to :func:`qqea.schedules.settings.pump_latency` at call time
-    (the DG645 latency of ``settings.ISWAP_DG645`` when that is set).
+    (``settings.iSWAP_DELAY``, the one pump latency of every pump path).
     One acquisition per qubit (acq_index 0): use a non-batched ScheduleGettable.
     """
     if dg_latency is None:
