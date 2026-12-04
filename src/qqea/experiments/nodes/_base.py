@@ -8,6 +8,7 @@ are only written when ``ok`` is True and ``update`` is True.
 
 import contextlib
 import functools
+import time
 import warnings
 from datetime import datetime
 
@@ -79,15 +80,64 @@ def batched_parameter(name, unit="", label=None, batch_size=None):
 
 
 class NodeBase:
-    """Holds the runtime instruments shared by every node."""
+    """Holds the runtime instruments shared by every node.
 
-    def __init__(self, quantum_device, meas_ctrl, acq_delay, instrument_coordinator=None):
+    ``twpa_pump`` (a TWPA pump generator such as :class:`qqea.experiments.hp83732b.HP83732B`) is optional. When it is set,
+    the resonator and readout calibrations first re-send the pump power, which makes the generator redo its level
+    calibration, and check its error queue for +610 "Track and hold failed": a stale or invalid held level leaves the TWPA
+    unpumped or wrongly pumped without setting any status bit. Without it those nodes skip the re-level. It can also be
+    assigned later (``nodes.twpa_pump = pump``).
+    """
+
+    def __init__(self, quantum_device, meas_ctrl, acq_delay, instrument_coordinator=None, twpa_pump=None):
         self.quantum_device = quantum_device
         self.meas_ctrl = meas_ctrl
         self.acq_delay = acq_delay
         self.instrument_coordinator = instrument_coordinator
+        self.twpa_pump = twpa_pump
+        self._twpa_skip_noted = False
         self.history = []
         self._tuids = []
+
+    # ------------------------------------------------------------------
+    # TWPA pump
+    # ------------------------------------------------------------------
+    def _relevel_twpa_pump(self, retries=1, settle=0.5):
+        """Re-send the TWPA pump power (forces its level calibration) and check the error queue.
+
+        Talks SCPI directly (``POW?``/``POW``, ``SYST:ERR?``), so any pump driver with ``ask``/``write`` works.
+        Errors other than +610 are printed; -420 (query unterminated) is ignored.
+
+        Returns
+        -------
+        bool
+            True if the pump re-levelled without a +610 "Track and hold failed" error (or no pump is set), False if the
+            error persists after ``retries`` extra attempts.
+        """
+        pump = getattr(self, "twpa_pump", None)
+        if pump is None:
+            if not getattr(self, "_twpa_skip_noted", False):
+                print("No twpa_pump set on CalibrationNodes: skipping the TWPA pump re-level.")
+                self._twpa_skip_noted = True
+            return True
+        for attempt in range(retries + 1):
+            pump.write(f"POW {float(pump.ask('POW?'))}")   # same as HP83732B.relevel()
+            time.sleep(settle)                             # ~30 ms level calibration (+70 ms with power protection)
+            errs = []
+            for _ in range(20):
+                e = pump.ask("SYST:ERR?").strip()
+                if e.lstrip("+").startswith("0"):
+                    break
+                errs.append(e)
+            failed = [e for e in errs if e.lstrip("+").startswith("610")]
+            other = [e for e in errs if not e.lstrip("+").startswith("610") and not e.startswith("-420")]
+            if other:
+                print(f"TWPA pump error queue: {other}")
+            if not failed:
+                return True
+            print(f"TWPA pump re-level failed (attempt {attempt + 1}/{retries + 1}): {failed}")
+        print("TWPA pump is not levelled; not calibrating. Check the pump (power, pulse mode, output).")
+        return False
 
     # ------------------------------------------------------------------
     # running

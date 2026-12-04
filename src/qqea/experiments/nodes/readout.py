@@ -1,6 +1,9 @@
 """Readout nodes: IQ-blob threshold/rotation and readout frequency, amplitude,
 duration and integration-weight optimization."""
 
+import json
+import os
+import time
 from typing import Iterable
 
 import numpy as np
@@ -14,7 +17,8 @@ from qqea.experiments.runners import (
     readout_len_optimization,
     readout_weight_optimization,
 )
-from qqea.fitting.fits import RO_amp_fit, RO_freq_fit, RO_len_fit, readout_weight_extractor
+from qqea.fitting.fits import IQ_blob_SNR, RO_amp_fit, RO_freq_fit, RO_len_fit, readout_weight_extractor
+from qqea.fitting.readout import _discriminate_columns, _split_ge_shots
 from qqea.schedules.single_qubit import (
     multiplexed_readout_calibration_sched,
     readout_calibration_sched,
@@ -36,7 +40,7 @@ class ReadoutNodes(NodeBase):
 
     @node
     def readout_calibration(self, qubit: BasicTransmonElement, num_points=6000,
-                            fidelity_threshold=0.9, plot=False, update=True):
+                            fidelity_threshold=0.9, plot=False, update=True, relevel_pump=True):
         """Calibrate the readout threshold and rotation via an IQ-blob measurement.
 
         Prepares the qubit in |0> and |1> ``num_points`` times each, fits the two
@@ -57,14 +61,21 @@ class ReadoutNodes(NodeBase):
         update : bool, optional
             Whether to write the fitted threshold/rotation back to the qubit
             on success (default True).
+        relevel_pump : bool, optional
+            Re-send the TWPA pump power and check its error queue first
+            (default True; needs ``twpa_pump`` on the instance, else skipped).
 
         Returns
         -------
         (bool, float or None)
             ``(True, avg_fidelity)`` if the fidelity gate passes, else
-            ``(False, None)``. On success, if ``update`` is True, the qubit's
-            acq_threshold and acq_rotation are updated in place.
+            ``(False, None)`` (also when the TWPA pump fails to re-level).
+            On success, if ``update`` is True, the qubit's acq_threshold and
+            acq_rotation are updated in place.
         """
+        if relevel_pump and not self._relevel_twpa_pump():
+            return False, None
+
         states = batched_parameter("states", batch_size=600)
         ro_cali_sched_kwargs = {
             "qubit": qubit,
@@ -106,7 +117,7 @@ class ReadoutNodes(NodeBase):
 
     @node
     def multiplexed_readout_calibration(self, qubits: Iterable[BasicTransmonElement], num_points=6000,
-                                        fidelity_threshold=0.9, plot=False, update=True):
+                                        fidelity_threshold=0.9, plot=False, update=True, relevel_pump=True):
         """Calibrate readout threshold/rotation for several qubits read out at once.
 
         Runs a single multiplexed IQ-blob measurement, mapping each qubit to its
@@ -128,6 +139,9 @@ class ReadoutNodes(NodeBase):
         update : bool, optional
             Whether to write the fitted threshold/rotation back to each
             passing qubit (default True).
+        relevel_pump : bool, optional
+            Re-send the TWPA pump power and check its error queue first
+            (default True; needs ``twpa_pump`` on the instance, else skipped).
 
         Returns
         -------
@@ -135,9 +149,12 @@ class ReadoutNodes(NodeBase):
             ``(all_ok, {name: fidelity, ...})``. ``all_ok`` is True only if every
             qubit passes the fidelity gate; the dict always reports each qubit's
             fidelity. Only qubits that pass have their readout params updated,
-            and only if ``update`` is True.
+            and only if ``update`` is True. If the TWPA pump fails to re-level,
+            returns ``(False, {name: None, ...})`` without measuring.
         """
         qubits = list(qubits)
+        if relevel_pump and not self._relevel_twpa_pump():
+            return False, {q.name: None for q in qubits}
         self._assign_acq_channels(qubits)
 
         states = batched_parameter("states", batch_size=600)
@@ -193,7 +210,7 @@ class ReadoutNodes(NodeBase):
     @node
     def ro_freq_optimization(self, qubit: BasicTransmonElement,
                              frequency_setpoints=None, freq_span=0.2e6, num_points=41,
-                             repetitions=1500, plot=False, update=True):
+                             repetitions=1500, plot=False, update=True, log=True):
         """Optimize the readout frequency for maximum ground/excited state SNR.
 
         Like ``drag_calibration``, this bypasses ``meas_ctrl``/``ScheduleGettable``
@@ -225,6 +242,13 @@ class ReadoutNodes(NodeBase):
         update : bool, optional
             Whether to write the optimal frequency back to the qubit on
             success (default True).
+        log : bool or str, optional
+            Append the scan (frequencies, IQ-blob SNR and single-shot fidelity
+            per frequency, the sweep center, the result) as one JSON line to
+            ``ro_freq_optimization_log.jsonl`` in the quantify data directory
+            (default True), or to the file path given. Run right after
+            ``resonator_calibration``, the sweep center is the fitted resonator
+            frequency, so the log builds a history of fidelity vs detuning from fr.
 
         Returns
         -------
@@ -235,8 +259,8 @@ class ReadoutNodes(NodeBase):
         """
         self._require_instrument_coordinator("ro_freq_optimization")
 
+        freq_center = qubit.clock_freqs.readout()
         if frequency_setpoints is None:
-            freq_center = qubit.clock_freqs.readout()
             frequency_setpoints = np.linspace(freq_center - freq_span, freq_center + freq_span, num_points)
 
         ro_freq_ds = readout_freq_optimization(
@@ -252,6 +276,10 @@ class ReadoutNodes(NodeBase):
 
         optimal_freq = self._try_fit(RO_freq_fit, ro_freq_ds, frequency_setpoints, plot=plot)
 
+        if log:
+            self._log_ro_freq_scan(qubit, ro_freq_ds, frequency_setpoints, freq_center, optimal_freq, repetitions,
+                                   path=log if isinstance(log, (str, os.PathLike)) else None)
+
         if optimal_freq is None or not np.isfinite(optimal_freq):
             print("RO frequency optimization failed. Please check the data.")
             return False, None
@@ -260,6 +288,34 @@ class ReadoutNodes(NodeBase):
             qubit.clock_freqs.readout(optimal_freq)
 
         return True, optimal_freq
+
+    @staticmethod
+    def _log_ro_freq_scan(qubit, ro_freq_ds, frequency_setpoints, freq_center, optimal_freq, repetitions, path=None):
+        """Append one RO-frequency scan (SNR and single-shot fidelity per frequency) as a JSON line to ``path``
+        (default ``<datadir>/ro_freq_optimization_log.jsonl``). Never raises: logging must not break a calibration."""
+        try:
+            if path is None:
+                from quantify_core.data.handling import get_datadir
+                path = os.path.join(get_datadir(), "ro_freq_optimization_log.jsonl")
+            g, e = _split_ge_shots(ro_freq_ds)
+            snr = [float(IQ_blob_SNR(g[:, i], e[:, i])) for i in range(g.shape[1])]
+            fid = [float(r[2]) for r in _discriminate_columns(g, e)]
+            rec = {
+                "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "qubit": qubit.name,
+                "freq_center": float(freq_center),
+                "frequencies": [float(f) for f in np.asarray(frequency_setpoints)],
+                "snr": snr,
+                "fidelity": fid,
+                "optimal_freq": None if optimal_freq is None or not np.isfinite(optimal_freq) else float(optimal_freq),
+                "repetitions": int(repetitions),
+                "pulse_amp": float(qubit.measure.pulse_amp()),
+                "integration_time": float(qubit.measure.integration_time()),
+            }
+            with open(path, "a") as fh:
+                fh.write(json.dumps(rec) + "\n")
+        except Exception as exc:  # pragma: no cover - logging only
+            print(f"RO frequency scan not logged: {exc!r}")
 
     @node
     def ro_amp_optimization(self, qubit: BasicTransmonElement,

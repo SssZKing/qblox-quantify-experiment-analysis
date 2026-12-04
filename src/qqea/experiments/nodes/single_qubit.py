@@ -14,6 +14,7 @@ from qqea.experiments.nodes._base import NodeBase, batched_parameter, node
 from qqea.experiments.runners import DRAG_calibration_sched
 from qqea.fitting.fits import (
     DRAG_fit,
+    all_zero_or_one,
     exp_decay_model,
     rabi_amplification_fit,
     ramsey_chevron_fit,
@@ -40,7 +41,8 @@ class SingleQubitNodes(NodeBase):
 
     @node
     def resonator_calibration(self, qubit: BasicTransmonElement, frequency_setpoints=None,
-                              amp=0.2, duration=5e-6, repetitions=100, plot=False, update=True):
+                              amp=0.2, duration=5e-6, repetitions=100, plot=False, update=True,
+                              relevel_pump=True):
         """Calibrate the resonator frequency of a qubit via spectroscopy.
 
         Parameters
@@ -61,14 +63,21 @@ class SingleQubitNodes(NodeBase):
         update : bool, optional
             Whether to write the fitted frequency back to the qubit on
             success (default True).
+        relevel_pump : bool, optional
+            Re-send the TWPA pump power and check its error queue first
+            (default True; needs ``twpa_pump`` on the instance, else skipped).
 
         Returns
         -------
         (bool, float or None)
             ``(True, resonator_freq)`` on a successful fit, else
-            ``(False, None)``. On success, if ``update`` is True, the qubit's
-            readout clock frequency is updated in place.
+            ``(False, None)`` (also when the TWPA pump fails to re-level).
+            On success, if ``update`` is True, the qubit's readout clock
+            frequency is updated in place.
         """
+        if relevel_pump and not self._relevel_twpa_pump():
+            return False, None
+
         if frequency_setpoints is None:
             freq_center = qubit.clock_freqs.readout()
             frequency_setpoints = np.linspace(freq_center - 2e6, freq_center + 2e6, 800)
@@ -344,6 +353,10 @@ class SingleQubitNodes(NodeBase):
             soft_avg=1, real_imag=False,
         )
 
+        if all_zero_or_one(ds.y0.values):
+            print(f'{quantity} data are all 0 or 1 (readout dead or threshold off): not fitted.')
+            return False, None
+
         # x0 is the delay in seconds; fit in microseconds so tau comes out in us
         delay_us = ds.x0.values * 1e6
         guess = exp_decay_model.guess(ds.y0.values, delay=delay_us)
@@ -438,8 +451,8 @@ class SingleQubitNodes(NodeBase):
 
     @node
     def multi_qubit_t1_and_t2(self, qubits: Iterable[BasicTransmonElement],
-                              tau_setpoints=np.hstack((np.arange(0, 40, 2),
-                                                       np.arange(40, 120, 4))) * 1e-6,
+                              tau_setpoints=np.hstack((np.arange(0, 40, 1),
+                                                       np.arange(40, 250, 2.5))) * 1e-6,
                               cases=(1, 2, 3), num_repeats=1,
                               artificial_detuning=100e3, repetitions=200,
                               r_squared=0.8, plot=False):
@@ -462,7 +475,9 @@ class SingleQubitNodes(NodeBase):
             One or two qubits, mapped in order to channels 0, 1
             (``t1_and_t2_fit`` reads only y0/y1).
         tau_setpoints : np.ndarray, optional
-            Delay times to sweep, in seconds.
+            Delay times to sweep, in seconds, shared by all cases. Default 0-39 us in 1 us steps and 40-247.5 us in
+            2.5 us steps (124 points): long enough for the echo to reach its plateau (a span of about 2 T1 lets the
+            free offset trade off against T2 echo) and at least 4 points per period of the 100 kHz Ramsey fringe.
         cases : sequence of int, optional
             Which experiments to run, any subset of (1, 2, 3) (default all).
         num_repeats : int, optional

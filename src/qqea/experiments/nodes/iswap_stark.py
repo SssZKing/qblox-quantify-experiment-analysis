@@ -1,16 +1,79 @@
-"""iSWAP AC-Stark phase nodes for a two-qubit edge."""
+"""Two-qubit edge nodes: iSWAP AC-Stark phases and the static ZZ."""
 
 from typing import Iterable
 
 import numpy as np
+from qcodes import ManualParameter
 from quantify_scheduler.device_under_test.transmon_element import BasicTransmonElement
 
 from qqea.experiments.nodes._base import NodeBase, batched_parameter, node
-from qqea.fitting.fits import rpe_quadrature_fit, rpe_rate_fit
+from qqea.fitting.fits import rpe_quadrature_fit, rpe_rate_fit, zz_static_fit
+from qqea.schedules.single_qubit import coupled_ramsey_sched
 from qqea.schedules.two_qubit import iswap_RPE_f, iswap_RPE_theta_sum
 
 
 class IswapStarkNodes(NodeBase):
+
+    # ------------------------------------------------------------------
+    # static ZZ (pump off)
+    # ------------------------------------------------------------------
+    @node
+    def zz_static_calibration(self, qubit: BasicTransmonElement, qubit_c: BasicTransmonElement,
+                              tau_setpoints=None, artificial_detuning=500e3, repetitions=200, plot=False):
+        """Calibrate the static ZZ of a qubit pair via a conditional Ramsey (pump off).
+
+        Ramsey on ``qubit`` with ``qubit_c`` in |0> and in |1> (:func:`qqea.schedules.single_qubit.coupled_ramsey_sched`),
+        fitted by :func:`qqea.fitting.single_qubit.zz_static_fit`.
+
+        Parameters
+        ----------
+        qubit : BasicTransmonElement
+            Target (Ramsey) qubit.
+        qubit_c : BasicTransmonElement
+            Control qubit, prepared in |0> or |1>.
+        tau_setpoints : np.ndarray, optional
+            Ramsey delays; default from the target's pulse duration to 10 us in 80 ns steps.
+        artificial_detuning : float, optional
+            Hz, must exceed |zeta| (default 500 kHz).
+        repetitions : int, optional
+            Number of repetitions for averaging (default 200).
+        plot : bool, optional
+            Whether to display the fit (default False).
+
+        Returns
+        -------
+        (bool, float or None)
+            ``(True, zeta_Hz)`` on a successful fit, else ``(False, None)``. On success the static ZZ is stored on the
+            pair's edge as ``iswap.zz_static`` if the edge (``<qubit>_<qubit_c>`` or ``<qubit_c>_<qubit>``) has that
+            parameter. Conditional phase in a time t = -360 deg x zeta x t.
+        """
+        if tau_setpoints is None:
+            tau_setpoints = np.arange(qubit.rxy.duration(), 10e-6, 0.08e-6)
+        tau = batched_parameter("tau", unit="s", label="Time", batch_size=int(np.size(tau_setpoints)))
+        cond = ManualParameter(name="condition", unit="#", label="Condition")
+        cond.batched = False
+        sched_kwargs = {"qubit": qubit, "qubit_c": qubit_c, "condition": cond, "times": tau,
+                        "artificial_detuning": artificial_detuning}
+        ds = self._run_sweep(
+            coupled_ramsey_sched, sched_kwargs, [tau, cond], [tau_setpoints, [0, 1]],
+            f"{qubit.name} {qubit_c.name} static ZZ", repetitions, grid=True, soft_avg=1, real_imag=True,
+        )
+        zeta = self._try_fit(zz_static_fit, ds, artificial_detuning, plot=plot)
+        if zeta is None or not np.isfinite(zeta):
+            print("Static ZZ fit failed. Please check the data.")
+            return False, None
+
+        edge = None
+        for name in (f"{qubit.name}_{qubit_c.name}", f"{qubit_c.name}_{qubit.name}"):
+            try:
+                edge = self.quantum_device.get_edge(name)
+                break
+            except Exception:
+                continue
+        if edge is not None and "zz_static" in getattr(getattr(edge, "iswap", None), "parameters", {}):
+            edge.iswap.zz_static(zeta)
+        print(f'Static ZZ calibrated: {zeta / 1e3:.2f} kHz')
+        return True, zeta
 
     # ------------------------------------------------------------------
     # iSWAP AC-Stark phases (two-qubit edge)

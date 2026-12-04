@@ -1,5 +1,5 @@
-"""Single-qubit calibration fits: Ramsey chevron, conditional Ramsey, Rabi
-error amplification, T1/T2/T2* and DRAG."""
+"""Single-qubit calibration fits: Ramsey chevron, conditional Ramsey, static ZZ,
+Rabi error amplification, T1/T2/T2* and DRAG."""
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -14,6 +14,19 @@ def v_line(x, a, b):
     return np.abs(a*x + b)
 
 
+def all_zero_or_one(y, atol=1e-9):
+    """True if every finite point is exactly 0 or 1 (or there are none).
+
+    Thresholded populations that are all 0 or all 1 (e.g. a dead readout or a
+    stale threshold put every shot in one state) carry no decay to fit, but an
+    exponential fit to a flat line still "converges" with R^2 = 1. Fits of such
+    data are disregarded.
+    """
+    y = np.asarray(y, dtype=float)
+    y = y[np.isfinite(y)]
+    return y.size == 0 or bool(np.all(np.isclose(y, 0.0, atol=atol) | np.isclose(y, 1.0, atol=atol)))
+
+
 def ramsey_chevron_fit(tuid, qubit, plot_data = False, plot_fit = False, real_imag = True):
     """Find f01 from a Ramsey chevron (Ramsey delay x0 versus drive detuning x1).
 
@@ -26,8 +39,9 @@ def ramsey_chevron_fit(tuid, qubit, plot_data = False, plot_fit = False, real_im
     Returns
     -------
     float or None
-        The fitted f01 in Hz, or ``None`` if the V-line fit is untrustworthy
-        (so callers should skip updating f01).
+        The fitted f01 in Hz, or ``None`` if the V-line fit is untrustworthy or
+        the data are all 0 or 1 (see ``all_zero_or_one``), so callers skip
+        updating f01.
     """
     if not isinstance(tuid, str):
         tuid = tuid.tuid
@@ -48,6 +62,10 @@ def ramsey_chevron_fit(tuid, qubit, plot_data = False, plot_fit = False, real_im
     else:
         signal = ram_che_ds.y0.values
         y0data = signal.reshape(ylen, xlen)
+
+    if all_zero_or_one(signal):
+        print('Ramsey chevron data are all 0 or 1 (readout dead or threshold off): not fitted, f01 not updated.')
+        return None
 
     if plot_data:
         plt.pcolor(tau*1e6, detuning/1e3, y0data, rasterized=True)
@@ -202,6 +220,65 @@ def conditional_ramsey_fit(con_ram_ds, plot = False, real_imag = True):
 
     return delta_freq, fit_result_list
 
+
+def zz_static_fit(dataset, artificial_detuning, plot=False, real_imag=True, r2_min=0.9):
+    """Static ZZ from a pump-off conditional Ramsey (x0 = tau, x1 = control state 0 / 1), quality-gated.
+
+    zeta = f(control |1>) - f(control |0>) of the target's Ramsey fringe, with the sign of the artificial detuning taken
+    into account. Sign convention: the conditional phase accumulated in a time t is -360 deg x zeta x t; the value
+    agrees with ``conditional_ramsey_fit``, which returns f0 - f1 of the same data.
+
+    Parameters
+    ----------
+    dataset : xarray.Dataset or str
+        Conditional Ramsey dataset or its TUID.
+    artificial_detuning : float
+        Artificial detuning of the Ramsey (Hz); its sign sets the sign of zeta, and |zeta| must stay below it.
+    plot : bool
+        Plot both fringes and fits.
+    real_imag : bool
+        Rotate I/Q onto one quadrature first (``rotate_real_imag``); else use y0.
+    r2_min : float
+        Minimum R^2 of both fringe fits.
+
+    Returns
+    -------
+    float or None
+        zeta in Hz, or None if either fringe fit fails the gate (R^2, lmfit success, finite) or the fringe folded through
+        zero (|zeta| >= |artificial_detuning|), so callers skip updating.
+    """
+    if isinstance(dataset, str):
+        dataset = load_dataset(dataset)
+    f, r2s, fits, curves = {}, {}, {}, {}
+    for c in (0, 1):
+        d = dataset.where(dataset.x1 == c, drop=True)
+        tau = np.unique(d.x0.values)
+        y = rotate_real_imag(d.y0.values, d.y1.values)[0] if real_imag else d.y0.values
+        res = decay_osci_model.fit(y, params=decay_osci_model.guess(y, t=tau), t=tau)
+        f[c], r2s[c], fits[c], curves[c] = float(res.params['frequency'].value), float(res.rsquared), res, (tau, y)
+    ok = all(np.isfinite(v) for v in f.values()) and min(r2s.values()) > r2_min and all(fits[c].success for c in (0, 1))
+    s = np.sign(artificial_detuning) or 1.0          # fringe frequency = |detuning + shift|; keep the detuning's sign
+    zeta = s * (f[1] - f[0])
+    if ok and not abs(zeta) < abs(artificial_detuning):
+        ok = False                                   # fringe folded through zero: detuning too small for this ZZ
+
+    if plot:
+        fig, ax = plt.subplots(figsize=(7, 4.5))
+        for c in (0, 1):
+            tau, y = curves[c]
+            ax.plot(tau * 1e6, y, 'o', ms=4, color=f'C{c}', label=f'control |{c}>, f = {f[c] / 1e3:.1f} kHz')
+            ax.plot(tau * 1e6, fits[c].best_fit, '-', color=f'C{c}', lw=1)
+        ax.set_xlabel('Ramsey delay (us)'); ax.set_ylabel('signal (a.u.)'); ax.legend(fontsize=8)
+        ax.set_title(f'static ZZ = {zeta / 1e3:.1f} kHz ({getattr(dataset, "tuid", "")})')
+        fig.tight_layout(); plt.show()
+
+    if not ok:
+        print(f'Static ZZ fit failed (R^2 {r2s[0]:.3f} / {r2s[1]:.3f}, zeta {zeta / 1e3:.1f} kHz). Not updated.')
+        return None
+    print(f'Static ZZ = {zeta / 1e3:.2f} kHz (R^2 {r2s[0]:.3f} / {r2s[1]:.3f})')
+    return zeta
+
+
 def rabi_amplification_fit(dataset, plot=False, real_imag=True):
     """Find the pi-pulse amplitude from an error-amplification Rabi dataset.
 
@@ -331,6 +408,7 @@ def t1_and_t2_fit(dataset, r_squared=0.8):
     [[q0_t1, q0_t2], [q1_t1, q1_t2]] when the dataset contains no case 3 data, otherwise
     [[q0_t1, q0_t2, q0_t2_ramsey, q0_ramsey_freq], [q1_t1, q1_t2, q1_t2_ramsey, q1_ramsey_freq]].
     Ramsey frequencies are in MHz (tau is fitted in μs).
+    Repeats whose data are all 0 or 1 (see ``all_zero_or_one``) are not fitted and give NaN.
     """
     if isinstance(dataset, str):
         dataset = load_dataset(dataset)
@@ -353,11 +431,11 @@ def t1_and_t2_fit(dataset, r_squared=0.8):
     q1_ramsey_freq_arr = []
 
     for i in range(y0_data.shape[0]):
-        decay_q0, rsq_q0 = _fast_exp_decay(tau, y0_data[i])
+        decay_q0, rsq_q0 = (np.nan, 0.0) if all_zero_or_one(y0_data[i]) else _fast_exp_decay(tau, y0_data[i])
         q0_t1_arr.append(decay_q0 if rsq_q0 > r_squared else np.nan)
 
         if multi:
-            decay_q1, rsq_q1 = _fast_exp_decay(tau, y1_data[i])
+            decay_q1, rsq_q1 = (np.nan, 0.0) if all_zero_or_one(y1_data[i]) else _fast_exp_decay(tau, y1_data[i])
             q1_t1_arr.append(decay_q1 if rsq_q1 > r_squared else np.nan)
 
     t2_dataset = dataset.where(dataset.x1 == 2, drop=1)
@@ -367,11 +445,11 @@ def t1_and_t2_fit(dataset, r_squared=0.8):
     multi = not np.isnan(y1_data).any()
 
     for i in range(y0_data.shape[0]):
-        decay_q0, rsq_q0 = _fast_exp_decay(tau, y0_data[i])
+        decay_q0, rsq_q0 = (np.nan, 0.0) if all_zero_or_one(y0_data[i]) else _fast_exp_decay(tau, y0_data[i])
         q0_t2_arr.append(decay_q0 if rsq_q0 > r_squared else np.nan)
 
         if multi:
-            decay_q1, rsq_q1 = _fast_exp_decay(tau, y1_data[i])
+            decay_q1, rsq_q1 = (np.nan, 0.0) if all_zero_or_one(y1_data[i]) else _fast_exp_decay(tau, y1_data[i])
             q1_t2_arr.append(decay_q1 if rsq_q1 > r_squared else np.nan)
 
     if not np.any(dataset.x1.values == 3):
@@ -384,13 +462,19 @@ def t1_and_t2_fit(dataset, r_squared=0.8):
     multi = not np.isnan(y1_data).any()
 
     for i in range(y0_data.shape[0]):
-        guess_q0 = decay_osci_model.guess(y0_data[i], t=tau)
-        fit_result_q0 = decay_osci_model.fit(y0_data[i], params=guess_q0, t=tau)
-        good_q0 = fit_result_q0.rsquared > r_squared
-        q0_t2_ramsey_arr.append(fit_result_q0.params['tau'].value if good_q0 else np.nan)
-        q0_ramsey_freq_arr.append(fit_result_q0.params['frequency'].value if good_q0 else np.nan)
+        if all_zero_or_one(y0_data[i]):
+            q0_t2_ramsey_arr.append(np.nan); q0_ramsey_freq_arr.append(np.nan)
+        else:
+            guess_q0 = decay_osci_model.guess(y0_data[i], t=tau)
+            fit_result_q0 = decay_osci_model.fit(y0_data[i], params=guess_q0, t=tau)
+            good_q0 = fit_result_q0.rsquared > r_squared
+            q0_t2_ramsey_arr.append(fit_result_q0.params['tau'].value if good_q0 else np.nan)
+            q0_ramsey_freq_arr.append(fit_result_q0.params['frequency'].value if good_q0 else np.nan)
 
         if multi:
+            if all_zero_or_one(y1_data[i]):
+                q1_t2_ramsey_arr.append(np.nan); q1_ramsey_freq_arr.append(np.nan)
+                continue
             guess_q1 = decay_osci_model.guess(y1_data[i], t=tau)
             fit_result_q1 = decay_osci_model.fit(y1_data[i], params=guess_q1, t=tau)
             good_q1 = fit_result_q1.rsquared > r_squared
@@ -407,20 +491,24 @@ def t1_and_t2_fit(dataset, r_squared=0.8):
 def linear(x, a, b):
     return a * x + b
 
-def DRAG_fit(dataset, motzoi_list, plot=True):
+def DRAG_fit(dataset, motzoi_list, plot=True, r2_threshold=0.9):
     """Find the optimal DRAG motzoi coefficient from an AllXY-style calibration.
 
     Two AllXY sequences ([(180,0),(90,90)] and [(180,90),(90,0)]) are swept over
     motzoi; each is equally sensitive to phase errors but with opposite sign, so
     their readout-signal difference is linear in motzoi and crosses zero at the
     motzoi that cancels the phase error. Real and imaginary parts are fit
-    independently and their intersection is taken as the optimal motzoi.
+    independently. The readout rotation can put all of the signal in one
+    quadrature, leaving the other flat noise, so the fit succeeds as long as
+    one quadrature has R^2 > ``r2_threshold``: if both pass, the intersection
+    of the two lines is the optimal motzoi; if only one passes, its zero
+    crossing is used.
 
     Returns
     -------
     float or None
-        The optimal motzoi coefficient, or ``None`` if either linear fit is
-        untrustworthy (so callers should skip updating rxy.motzoi).
+        The optimal motzoi coefficient, or ``None`` if neither linear fit is
+        trustworthy (so callers should skip updating rxy.motzoi).
     """
     motzoi_list = np.asarray(motzoi_list, dtype=float)
     g0 = dataset[list(dataset.data_vars)[0]].values[0::2]
@@ -438,31 +526,45 @@ def DRAG_fit(dataset, motzoi_list, plot=True):
     r2_real = r_squared(diff.real, linear(motzoi_list, *popt1))
     r2_imag = r_squared(diff.imag, linear(motzoi_list, *popt2))
 
-    # Get intersection point
     a1, b1 = popt1
     a2, b2 = popt2
-    optimal_motzoi = (b2 - b1) / (a1 - a2)
+    real_ok = r2_real > r2_threshold
+    imag_ok = r2_imag > r2_threshold
+    if real_ok and imag_ok:
+        optimal_motzoi = (b2 - b1) / (a1 - a2)       # intersection of the two lines
+        used = 'intersection'
+    elif real_ok:
+        optimal_motzoi = -b1 / a1
+        used = 'real zero crossing'
+    elif imag_ok:
+        optimal_motzoi = -b2 / a2
+        used = 'imag zero crossing'
+    else:
+        optimal_motzoi = np.nan
+        used = 'none'
 
     if plot:
         plt.plot(motzoi_list, np.real(diff), label='real', c='C0')
         plt.plot(motzoi_list, np.imag(diff), label='imag', c='C1')
         plt.plot(motzoi_list, linear(motzoi_list, *popt1), label='Fit Real', linestyle='--', c='C0')
         plt.plot(motzoi_list, linear(motzoi_list, *popt2), label='Fit Imag', linestyle='--', c='C1')
-        plt.axvline(optimal_motzoi, color='red', linestyle=':', label=f'Optimal Motzoi: {optimal_motzoi:.3f}')
+        if np.isfinite(optimal_motzoi):
+            plt.axvline(optimal_motzoi, color='red', linestyle=':', label=f'Optimal Motzoi: {optimal_motzoi:.3f}')
+        plt.axhline(0, color='gray', lw=0.5)
         plt.legend()
         plt.title('DRAG Calibration Fit')
         plt.xlabel('Motzoi Coefficient')
         plt.ylabel('Difference in Readout Signal')
         plt.show()
 
-    fit_ok = np.isfinite(optimal_motzoi) and r2_real > 0.8 and r2_imag > 0.8
+    fit_ok = bool(np.isfinite(optimal_motzoi))
 
     if not fit_ok:
         print(f'DRAG fit failed (R^2_real={r2_real:.3f}, R^2_imag={r2_imag:.3f}, '
-              f'motzoi={optimal_motzoi:.4f}). Motzoi not updated.')
+              f'both <= {r2_threshold}). Motzoi not updated.')
         return None
 
-    print(f'Optimal motzoi = {optimal_motzoi:.4f}  '
+    print(f'Optimal motzoi = {optimal_motzoi:.4f}  from {used}  '
           f'(R^2_real={r2_real:.3f}, R^2_imag={r2_imag:.3f})')
 
     return optimal_motzoi

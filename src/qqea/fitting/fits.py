@@ -78,12 +78,14 @@ from qqea.fitting.readout import (
 from qqea.fitting.saving import save_retrieve_acquisition_dataset
 from qqea.fitting.single_qubit import (
     DRAG_fit,
+    all_zero_or_one,
     conditional_ramsey_fit,
     linear,
     rabi_amplification_fit,
     ramsey_chevron_fit,
     t1_and_t2_fit,
     v_line,
+    zz_static_fit,
 )
 from qqea.fitting.two_qubit import (
     iswap_chevron_fit,
