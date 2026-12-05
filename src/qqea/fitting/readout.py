@@ -552,3 +552,79 @@ def readout_fidelities(ds):
         best = np.argmax(f_g + f_e)
         out.append((f_g[best], f_e[best]))
     return out
+
+
+def readout_excitation_select(frequencies, excitation, f_opt, threshold=0.005, max_shift=300e3, plot=False):
+    """Pick a readout frequency at which a readout tone does not excite the qubit.
+
+    A readout tone at the operating amplitude can drive the qubit out of |0> once the resonator holds more than a
+    threshold number of photons (a measurement-induced transition). The excitation then shows as a plateau in tone
+    frequency, about the resonator linewidth wide, with sharp edges; outside it the qubit stays at its thermal
+    population. ``excitation`` is P(1) after a tone at each frequency minus P(1) without a tone (see
+    :func:`qqea.schedules.single_qubit.readout_excitation_sched`).
+
+    Rule. A frequency is *safe* if its excitation is <= ``threshold``. If ``f_opt`` (the current readout frequency,
+    e.g. the SNR optimum) is safe together with both grid neighbours, it is returned unchanged. Otherwise the safe
+    frequency closest to ``f_opt`` is returned whose neighbour on the side away from ``f_opt`` (that is, away from
+    the excitation window) is safe as well, so a single quiet point inside a noisy plateau is not chosen. Ties go to
+    the lower excitation. The shift may not exceed ``max_shift``.
+
+    Parameters
+    ----------
+    frequencies : array_like
+        Tone frequencies in Hz, sorted ascending, evenly spaced; must contain ``f_opt`` to within half a step.
+    excitation : array_like
+        Excitation (P(1) above the no-tone reference) per frequency.
+    f_opt : float
+        Current readout frequency in Hz.
+    threshold : float, optional
+        Largest excitation counted as none (default 0.005).
+    max_shift : float, optional
+        Largest allowed distance from ``f_opt`` in Hz (default 300 kHz).
+    plot : bool, optional
+        Plot excitation against the offset from ``f_opt`` (default False).
+
+    Returns
+    -------
+    float or None
+        The chosen readout frequency in Hz (``f_opt`` itself when it is safe), or None if no frequency within
+        ``max_shift`` qualifies or the input is unusable.
+    """
+    f = np.asarray(frequencies, dtype=float)
+    exc = np.asarray(excitation, dtype=float)
+    if f.ndim != 1 or f.size < 3 or exc.shape != f.shape or not np.all(np.isfinite(f)) or not np.all(np.isfinite(exc)):
+        return None
+    if np.any(np.diff(f) <= 0):
+        return None
+    step = float(np.median(np.diff(f)))
+    i0 = int(np.argmin(np.abs(f - f_opt)))
+    if abs(f[i0] - f_opt) > step / 2:
+        return None
+    safe = exc <= threshold
+    chosen = None
+    if safe[i0] and (i0 == 0 or safe[i0 - 1]) and (i0 == f.size - 1 or safe[i0 + 1]):
+        chosen = float(f_opt)
+    else:
+        best = None
+        for i in range(f.size):
+            if i == i0 or not safe[i] or abs(f[i] - f_opt) > max_shift + 1e-9:
+                continue
+            away = i - 1 if f[i] < f_opt else i + 1
+            if away < 0 or away >= f.size or not safe[away]:
+                continue
+            key = (abs(f[i] - f_opt), exc[i])
+            if best is None or key < best[0]:
+                best = (key, i)
+        if best is not None:
+            chosen = float(f[best[1]])
+    if plot:
+        fig, ax = plt.subplots(figsize=(6, 3.5))
+        ax.plot((f - f_opt) / 1e3, exc * 100, "-o", ms=3, label="excitation")
+        ax.axhline(threshold * 100, ls=":", c="gray", label="threshold")
+        if chosen is not None:
+            ax.axvline((chosen - f_opt) / 1e3, ls="--", label="chosen %+.0f kHz" % ((chosen - f_opt) / 1e3))
+        ax.set_xlabel("tone frequency - current readout (kHz)")
+        ax.set_ylabel("excitation (%)")
+        ax.legend()
+        plt.show()
+    return chosen

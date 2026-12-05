@@ -1070,6 +1070,52 @@ def multiplexed_readout_calibration_sched(
         schedule.add(IdlePulse(duration=4e-9), label=f"end {i}")
     return schedule
     
+def readout_excitation_sched(
+    frequencies: Union[np.ndarray, float],
+    qubit: BasicTransmonElement,
+    tone_amp: Optional[float] = None,
+    tone_duration: Optional[float] = None,
+    gap: float = 5e-6,
+    reference_last: bool = True,
+    repetitions: int = 1,
+    acq_protocol: Literal["ThresholdedAcquisition", "SSBIntegrationComplex"] = "ThresholdedAcquisition",
+) -> Schedule:
+    """Excitation of a qubit in |0> by a tone on its readout port, against the tone frequency.
+
+    Per point: Reset -> the readout clock set to the point's frequency -> a square tone of ``tone_amp`` (default the
+    qubit's readout amplitude) for ``tone_duration`` (default the readout pulse duration) on the readout port ->
+    the clock set back to its configured readout frequency -> ``gap`` -> a readout at the readout frequency
+    (``acq_index`` = point index). With thresholded acquisition the average is P(1) after the tone.
+
+    With ``reference_last`` the LAST frequency is a reference point: no tone, the same timing otherwise (its value is
+    only a label), so the excitation is P(1)[point] - P(1)[last]. A readout tone that excites the qubit inside the
+    resonator line shows up as a plateau over frequency; see :func:`qqea.fitting.readout.readout_excitation_select`.
+    """
+    frequencies = np.asarray(frequencies, dtype=float)
+    frequencies = frequencies.reshape(frequencies.shape or (1,))
+    amp = qubit.measure.pulse_amp() if tone_amp is None else float(tone_amp)
+    duration = qubit.measure.pulse_duration() if tone_duration is None else float(tone_duration)
+    port, clock = qubit.ports.readout(), qubit.name + ".ro"
+
+    schedule = Schedule("Readout excitation(TWPA)", repetitions)
+    n = frequencies.size
+    for i, freq in enumerate(frequencies):
+        schedule.add(Reset(qubit.name), label=f"Reset {i}")
+        if reference_last and i == n - 1:
+            schedule.add(IdlePulse(duration=duration), label=f"no tone {i}")
+        else:
+            schedule.add(SetClockFrequency(clock=clock, clock_freq_new=float(freq)), label=f"set_freq {i}")
+            schedule.add(SquarePulse(duration=duration, amp=amp, port=port, clock=clock), label=f"tone {i}")
+            schedule.add(SetClockFrequency(clock=clock, clock_freq_new=None), label=f"reset_freq {i}")
+        ro = schedule.add(
+            Measure(qubit.name, acq_index=i, acq_protocol=acq_protocol),
+            ref_pt="end", rel_time=gap, label=f"Measurement {i}",
+        )
+        schedule.add(IdlePulse(duration=4e-9), ref_op=ro, ref_pt="end")  # TWPA marker: compile pass
+        schedule.add(IdlePulse(duration=4e-9), label=f"end {i}")
+    return schedule
+
+
 def readout_calibration_sched(
     qubit: BasicTransmonElement,
     prepared_states: List[int],

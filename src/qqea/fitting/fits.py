@@ -70,6 +70,7 @@ from qqea.fitting.readout import (
     RO_amp_fit,
     RO_freq_fit,
     RO_len_fit,
+    readout_excitation_select,
     readout_weight_extractor,
     rotate_IQ_blob,
     rotate_real_imag,

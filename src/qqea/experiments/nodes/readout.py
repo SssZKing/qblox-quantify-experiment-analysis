@@ -17,11 +17,20 @@ from qqea.experiments.runners import (
     readout_len_optimization,
     readout_weight_optimization,
 )
-from qqea.fitting.fits import IQ_blob_SNR, RO_amp_fit, RO_freq_fit, RO_len_fit, readout_weight_extractor
+from qqea.fitting.fits import (
+    IQ_blob_SNR,
+    RO_amp_fit,
+    RO_freq_fit,
+    RO_len_fit,
+    all_zero_or_one,
+    readout_excitation_select,
+    readout_weight_extractor,
+)
 from qqea.fitting.readout import _discriminate_columns, _split_ge_shots
 from qqea.schedules.single_qubit import (
     multiplexed_readout_calibration_sched,
     readout_calibration_sched,
+    readout_excitation_sched,
 )
 
 
@@ -316,6 +325,114 @@ class ReadoutNodes(NodeBase):
                 fh.write(json.dumps(rec) + "\n")
         except Exception as exc:  # pragma: no cover - logging only
             print(f"RO frequency scan not logged: {exc!r}")
+
+    @node
+    def readout_excitation_calibration(self, qubit: BasicTransmonElement, frequency_setpoints=None, span=300e3,
+                                       step=25e3, threshold=0.005, max_shift=300e3, gap=5e-6, repetitions=3000,
+                                       plot=False, update=True, log=True):
+        """Move the readout frequency out of a readout-induced excitation window, if it is in one.
+
+        A readout tone at the operating amplitude can excite the qubit once the resonator holds more photons than a
+        threshold (a measurement-induced transition): every readout then leaves the qubit in |1> with some
+        probability, which spoils active reset, mid-circuit and repeated readouts. The window is about the resonator
+        linewidth wide and moves with the bias, so run this step after ``ro_freq_optimization`` and before
+        ``readout_calibration`` (the threshold must be recalibrated at the new frequency).
+
+        Measures P(1) after a readout-port tone (the qubit's readout amplitude and duration) at each frequency of the
+        sweep plus one no-tone reference (:func:`qqea.schedules.single_qubit.readout_excitation_sched`, through
+        ``meas_ctrl``), and picks a frequency with
+        :func:`qqea.fitting.readout.readout_excitation_select`: the current frequency if it and its neighbours are
+        below ``threshold``, else the closest safe one within ``max_shift``. The readout amplitude is never changed.
+
+        Parameters
+        ----------
+        qubit : BasicTransmonElement
+            The qubit object to calibrate.
+        frequency_setpoints : np.ndarray, optional
+            Tone frequencies in Hz (ascending, evenly spaced, containing the current readout frequency). Default:
+            the current readout frequency +/- ``span`` in steps of ``step``.
+        span, step : float, optional
+            Default sweep half-width and step in Hz (300 kHz, 25 kHz).
+        threshold : float, optional
+            Largest excitation above the no-tone reference counted as none (default 0.005).
+        max_shift : float, optional
+            Largest allowed frequency change in Hz (default 300 kHz).
+        gap : float, optional
+            Idle between the tone and the readout (default 5 us).
+        repetitions : int, optional
+            Shots per point (default 3000).
+        plot : bool, optional
+            Plot excitation against the offset (default False).
+        update : bool, optional
+            Write the chosen frequency to ``qubit.clock_freqs.readout`` on success (default True).
+        log : bool or str, optional
+            Append the scan as one JSON line to ``readout_excitation_log.jsonl`` in the quantify data directory
+            (default True), or to the file path given.
+
+        Returns
+        -------
+        (bool, float or None)
+            ``(True, frequency)`` with the chosen readout frequency (unchanged when the current one is safe), else
+            ``(False, None)``. The qubit's readout frequency is updated only on success.
+        """
+        f_opt = qubit.clock_freqs.readout()
+        if frequency_setpoints is None:
+            n = int(round(span / step))
+            frequency_setpoints = f_opt + step * np.arange(-n, n + 1)
+        frequency_setpoints = np.asarray(frequency_setpoints, dtype=float)
+        setpoints = np.append(frequency_setpoints, f_opt)       # last point: no-tone reference
+        freq = batched_parameter("ro_tone_frequency", unit="Hz", label="Tone frequency", batch_size=setpoints.size)
+        sched_kwargs = {"qubit": qubit, "frequencies": freq, "gap": gap, "reference_last": True,
+                        "acq_protocol": "ThresholdedAcquisition"}
+        ds = self._run_sweep(readout_excitation_sched, sched_kwargs, freq, setpoints, f"{qubit.name} RO excitation",
+                             repetitions, soft_avg=1, real_imag=False)
+        p1 = np.asarray(ds.y0.values, dtype=float)
+        if all_zero_or_one(p1):
+            print("RO excitation data are all 0 or 1 (readout dead or threshold off): not used.")
+            return False, None
+        reference = float(p1[-1])
+        excitation = p1[:-1] - reference
+        chosen = self._try_fit(readout_excitation_select, frequency_setpoints, excitation, f_opt,
+                               threshold=threshold, max_shift=max_shift, plot=plot)
+        if log:
+            self._log_ro_excitation_scan(qubit, frequency_setpoints, p1[:-1], reference, f_opt, chosen, threshold,
+                                         repetitions, path=log if isinstance(log, (str, os.PathLike)) else None)
+        if chosen is None or not np.isfinite(chosen):
+            print(f"{qubit.name}: no readout frequency within {max_shift / 1e3:.0f} kHz is free of readout-induced "
+                  f"excitation (threshold {threshold:.3f}); readout frequency not changed.")
+            return False, None
+        if chosen != f_opt:
+            print(f"{qubit.name}: readout frequency moved {(chosen - f_opt) / 1e3:+.0f} kHz out of a readout-induced "
+                  f"excitation window (max excitation {excitation.max():.3f}).")
+            if update:
+                qubit.clock_freqs.readout(chosen)
+        return True, chosen
+
+    @staticmethod
+    def _log_ro_excitation_scan(qubit, frequencies, p1, reference, f_opt, chosen, threshold, repetitions, path=None):
+        """Append one readout-excitation scan as a JSON line to ``path`` (default
+        ``<datadir>/readout_excitation_log.jsonl``). Never raises."""
+        try:
+            if path is None:
+                from quantify_core.data.handling import get_datadir
+                path = os.path.join(get_datadir(), "readout_excitation_log.jsonl")
+            rec = {
+                "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "qubit": qubit.name,
+                "f_opt": float(f_opt),
+                "frequencies": [float(f) for f in np.asarray(frequencies)],
+                "p1": [float(x) for x in np.asarray(p1)],
+                "reference_p1": float(reference),
+                "threshold": float(threshold),
+                "chosen": None if chosen is None or not np.isfinite(chosen) else float(chosen),
+                "repetitions": int(repetitions),
+                "pulse_amp": float(qubit.measure.pulse_amp()),
+                "pulse_duration": float(qubit.measure.pulse_duration()),
+            }
+            with open(path, "a") as fh:
+                fh.write(json.dumps(rec) + "\n")
+        except Exception as exc:  # pragma: no cover - logging only
+            print(f"RO excitation scan not logged: {exc!r}")
 
     @node
     def ro_amp_optimization(self, qubit: BasicTransmonElement,
