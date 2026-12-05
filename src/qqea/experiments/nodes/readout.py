@@ -329,14 +329,15 @@ class ReadoutNodes(NodeBase):
     @node
     def readout_excitation_calibration(self, qubit: BasicTransmonElement, frequency_setpoints=None, span=300e3,
                                        step=25e3, threshold=0.005, max_shift=300e3, gap=5e-6, repetitions=3000,
-                                       plot=False, update=True, log=True):
+                                       max_reference_p1=0.1, plot=False, update=True, log=True):
         """Move the readout frequency out of a readout-induced excitation window, if it is in one.
 
         A readout tone at the operating amplitude can excite the qubit once the resonator holds more photons than a
         threshold (a measurement-induced transition): every readout then leaves the qubit in |1> with some
         probability, which spoils active reset, mid-circuit and repeated readouts. The window is about the resonator
-        linewidth wide and moves with the bias, so run this step after ``ro_freq_optimization`` and before
-        ``readout_calibration`` (the threshold must be recalibrated at the new frequency).
+        linewidth wide and moves with the bias, so run this step after ``ro_freq_optimization`` and a
+        ``readout_calibration`` at that frequency (the scan reads the qubit with the current threshold), and run
+        ``readout_calibration`` again after it (the threshold must be recalibrated at a new frequency).
 
         Measures P(1) after a readout-port tone (the qubit's readout amplitude and duration) at each frequency of the
         sweep plus one no-tone reference (:func:`qqea.schedules.single_qubit.readout_excitation_sched`, through
@@ -361,6 +362,10 @@ class ReadoutNodes(NodeBase):
             Idle between the tone and the readout (default 5 us).
         repetitions : int, optional
             Shots per point (default 3000).
+        max_reference_p1 : float, optional
+            Largest P(1) of the no-tone reference accepted (default 0.1). A higher value means the qubit is not read
+            as |0> after a passive reset, i.e. the threshold is not calibrated at the current readout frequency: the
+            scan is then not used (excitation relative to a wrong reference would look like none).
         plot : bool, optional
             Plot excitation against the offset (default False).
         update : bool, optional
@@ -391,6 +396,13 @@ class ReadoutNodes(NodeBase):
             print("RO excitation data are all 0 or 1 (readout dead or threshold off): not used.")
             return False, None
         reference = float(p1[-1])
+        if not np.isfinite(reference) or reference > max_reference_p1:
+            print(f"{qubit.name}: no-tone reference P(1) = {reference:.3f} > {max_reference_p1:.3f}: the readout threshold is not "
+                  f"calibrated at {f_opt / 1e6:.4f} MHz (run readout_calibration first); RO excitation scan not used.")
+            if log:
+                self._log_ro_excitation_scan(qubit, frequency_setpoints, p1[:-1], reference, f_opt, None, threshold,
+                                             repetitions, path=log if isinstance(log, (str, os.PathLike)) else None)
+            return False, None
         excitation = p1[:-1] - reference
         chosen = self._try_fit(readout_excitation_select, frequency_setpoints, excitation, f_opt,
                                threshold=threshold, max_shift=max_shift, plot=plot)

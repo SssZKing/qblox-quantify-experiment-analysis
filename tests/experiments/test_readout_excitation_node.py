@@ -81,3 +81,20 @@ def test_update_false_reports_without_writing():
     nodes._run_sweep = fake_sweep(window(0, 225e3, f0))
     assert nodes.readout_excitation_calibration(q, log=False, update=False) == (True, f0 - 25e3)
     assert q.clock_freqs.readout() == f0
+
+
+def test_reference_not_read_as_zero_is_not_used():
+    """Stale threshold (no-tone reference read mostly as 1): the scan must fail, not pass as 'no excitation'."""
+    q = qubit()
+    f0 = q.clock_freqs.readout()
+    nodes = make_nodes()
+
+    def p1(setpoints):
+        out = np.full(setpoints.size, 0.98)
+        off = setpoints - f0
+        out[(off >= 0) & (off <= 50e3)] = 0.89           # what a garbled assignment looked like on hardware
+        out[-1] = 0.98                                   # no-tone reference
+        return out
+    nodes._run_sweep = fake_sweep(p1)
+    assert nodes.readout_excitation_calibration(q, log=False) == (False, None)
+    assert q.clock_freqs.readout() == f0
