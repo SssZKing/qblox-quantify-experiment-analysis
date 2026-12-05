@@ -4,6 +4,8 @@ Conventions: basis |Q1 Q2> = 00, 01, 10, 11 with Q1 = the dataset's first data v
 and the first Kronecker factor. Stokes vectors hold the 15 expectation values <P> of the
 non-identity two-qubit Paulis in the order IX, IY, IZ, XI, XX, ..., ZZ (``STOKES_LABELS``).
 """
+import warnings
+
 import numpy as np
 from scipy.optimize import least_squares
 
@@ -189,12 +191,18 @@ def mle_residuals(t, measured_stokes):
     return compute_stokes(T2rho(t2T(t))) - measured_stokes
 
 
-def mle_rho(rho, max_nfev=3000):
+def mle_rho(rho, max_nfev=20000):
     """Least-squares maximum-likelihood state for a linear-inversion rho, as done in the
     notebooks: start from rho's Cholesky factor and fit the Stokes vector with
-    ``mle_residuals``. ``project_rho`` gives the same state in closed form."""
+    ``mle_residuals``. ``project_rho`` gives the same state in closed form.
+
+    Some states need more than 3000 evaluations (the old cap) to converge. A fit that stops at
+    ``max_nfev`` returns its last iterate with a RuntimeWarning; it does not raise."""
     t0 = T2t(rho2T(rho))
     res = least_squares(mle_residuals, t0, args=(compute_stokes(rho),), max_nfev=max_nfev)
+    if not res.success:
+        warnings.warn("mle_rho: least_squares did not converge (%s, %d evaluations); returning the last iterate"
+                      % (res.message, res.nfev), RuntimeWarning, stacklevel=2)
     return T2rho(t2T(res.x))
 
 
