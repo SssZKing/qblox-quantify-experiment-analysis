@@ -4,6 +4,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-11
+
+Upgrading from 0.2: `qqea.compat` is removed (see Removed), and `settings.pump_latency()` now raises when an old
+`latency` key disagrees with `iSWAP_DELAY` (see Changed).
+
 ### Added
 - `qqea.fitting.xeb`: two-qubit cross-entropy benchmarking -- random circuits of physical pi/2 layers, vectorised ideal
   simulation, least-squares F(m) and its decay, speckle purity (incoherent part), and a fit of the applied gate
@@ -12,6 +17,36 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follo
   pulses together, lead + slot, readout right after the last layer, APPEND), an optional external pump-gate marker per
   slot, and `circuit_string` for the GST acquisition path (bracketed layers: an unbracketed layer is run as two
   sequential layers).
+- `CalibrationNodes.ro_freq_excitation_calibration`: the readout frequency from fidelity and readout-induced excitation
+  in one sweep. The window is relative to the resonator frequency; per frequency a |g> readout, a second readout of the
+  same shot and an |e> readout. It picks the best-fidelity frequency whose P(second = 1 | first = 0), and that of its
+  neighbours, stays below a limit. Analysis, selection and plot (fidelity and SNR, excitation) in `qqea.fitting.readout`
+  (`ro_freq_excitation_analysis`, `ro_freq_excitation_select`, `ro_freq_excitation_fit`); schedule and runner
+  `readout_freq_excitation_schedule` / `readout_freq_excitation` in `qqea.experiments.runners` (the sweep is split to fit
+  the APPEND bin memory); JSON-line scan log.
+- `CalibrationNodes.readout_excitation_calibration` with `readout_excitation_sched` and `readout_excitation_select`: a
+  readout-port tone against frequency with a no-tone reference; moves the readout frequency only when the current one
+  excites the qubit, and rejects a scan whose reference is not read as |0> (`max_reference_p1`).
+- `zz_static_fit` and `CalibrationNodes.zz_static_calibration`: static ZZ from a pump-off conditional Ramsey,
+  quality-gated.
+- `qqea.experiments.hp83732b.HP83732B`: full SCPI driver (ALC, vernier DAC, protection, status registers, `relevel`,
+  `get_errors`, `health`); switching pulse mode re-levels; the `rf_output` alias and `on()` / `off()` are kept.
+- Fitting: `rb_simple_fit(..., return_err=True)` bootstrap errors; `DRAG_fit` works from one quadrature
+  (`r2_threshold`); `all_zero_or_one` guard in `t1_and_t2_fit` (repeats) and `ramsey_chevron_fit`.
+- Calibration nodes: optional TWPA pump re-levelling before the resonator and readout calibrations (`relevel_pump`);
+  `ro_freq_optimization` scan log (`log=True` or a path).
+
+### Changed
+- One pump latency for every pump path: `settings.iSWAP_DELAY` (marker edge to pump on chip) serves the marker-gated and
+  the DG645 path alike, and `ISWAP_DG645` describes only the train (width, gap). An old `latency` key is accepted only if
+  it equals `iSWAP_DELAY`; otherwise `settings.pump_latency()` raises `ValueError`.
+- `qqea.tomography.state.mle_rho`: default `max_nfev` 3000 -> 20000, and a `RuntimeWarning` when the solver stops
+  without converging (it returned the last iterate silently).
+- The T1 / echo decay nodes refuse all-0/1 thresholded data; the coherence node's default delays extend to 247.5 us.
+
+### Removed
+- `qqea.compat` (the drop-in `pycqed_randomized_benchmarking.utils` layer). Import the builders from `qqea.schedules`
+  and set the run-time knobs on `qqea.schedules.settings`; the README's table maps the old names.
 
 ## [0.2.0] - 2026-12-03
 
