@@ -628,3 +628,151 @@ def readout_excitation_select(frequencies, excitation, f_opt, threshold=0.005, m
         ax.legend()
         plt.show()
     return chosen
+
+
+# ----------------------------------------------------------------------------
+# readout frequency from fidelity and readout-induced excitation together
+# ----------------------------------------------------------------------------
+def _split_gxe_shots(dataset):
+    """First |g> readout, second readout of the same shot, and |e> readout of a
+    :func:`qqea.experiments.runners.readout_freq_excitation` sweep: three (shots, n_frequencies) complex arrays."""
+    data = np.asarray(dataset[list(dataset.data_vars)[0]].values)
+    return data[:, 0::3], data[:, 1::3], data[:, 2::3]
+
+
+def ro_freq_excitation_analysis(dataset):
+    """Per readout frequency of a :func:`qqea.experiments.runners.readout_freq_excitation` sweep:
+
+    * ``fidelity``: single-shot assignment fidelity (0-1) of the |g>/|e> pair (``two_state_discriminator``, optimal
+      threshold at that frequency), and ``snr`` (``IQ_blob_SNR``);
+    * ``excitation``: P(second readout = 1 | first readout = 0), both classified with that frequency's threshold.
+      The second readout follows the first after a short gap, so this is the excitation caused by one readout pulse
+      plus the assignment error of the second readout (no thermal part: the first readout already selected |0>). The
+      assignment part is the floor of the curve (~0.5-1.5 %, set by the blob separation); an excitation window stands out
+      above it by several percent;
+    * ``p1_first``: P(first readout = 1), the thermal population plus assignment error, as a check.
+
+    Returns a dict of 1-D arrays (one entry per frequency) plus ``n_first0`` (shots that read 0 first).
+    """
+    g1, g2, e = _split_gxe_shots(dataset)
+    out = {k: [] for k in ("fidelity", "snr", "excitation", "p1_first", "n_first0")}
+    for i in range(g1.shape[1]):
+        angle, thr, fid = two_state_discriminator(g1[:, i].real, g1[:, i].imag, e[:, i].real, e[:, i].imag,
+                                                  b_print=False, b_plot=False)[:3]
+        c, s = np.cos(angle), np.sin(angle)
+        first1 = (g1[:, i].real * c - g1[:, i].imag * s) > thr
+        second1 = (g2[:, i].real * c - g2[:, i].imag * s) > thr
+        n0 = int((~first1).sum())
+        out["fidelity"].append(float(fid) / 100.0 if fid > 1.0 else float(fid))   # two_state_discriminator: percent
+        out["snr"].append(float(IQ_blob_SNR(g1[:, i], e[:, i])))
+        out["excitation"].append(float(second1[~first1].mean()) if n0 else float("nan"))
+        out["p1_first"].append(float(first1.mean()))
+        out["n_first0"].append(n0)
+    return {k: np.asarray(v) for k, v in out.items()}
+
+
+def _running_mean(y, window):
+    """Mean over ``window`` neighbouring points (odd), shrinking at the edges; NaNs ignored."""
+    y = np.asarray(y, dtype=float)
+    h = max(int(window), 1) // 2
+    return np.array([np.nanmean(y[max(0, i - h):i + h + 1]) for i in range(y.size)])
+
+
+def ro_freq_excitation_select(frequencies, fidelity, excitation, max_excitation=0.02, guard=1, smooth=3):
+    """Pick the readout frequency with the best fidelity among those whose readout does not excite the qubit.
+    ``excitation`` is P(second = 1 | first = 0) of :func:`ro_freq_excitation_analysis` (assignment floor included, so the
+    default limit of 2 % sits above that floor and below a real window).
+
+    A readout tone at the operating amplitude can drive the qubit out of |0> once the resonator holds more photons
+    than a threshold (a measurement-induced transition); that shows as a window in readout frequency, about a
+    resonator linewidth wide, with sharp edges. The highest-SNR frequency can sit inside it.
+
+    Rule. A frequency is allowed if its excitation and that of its ``guard`` neighbours on each side (those inside the
+    sweep) are all <= ``max_excitation``, so a single quiet point inside or at the edge of a window is not chosen.
+    Among the allowed frequencies, the one with the highest fidelity averaged over ``smooth`` neighbouring points is
+    returned (the average keeps one noisy point from deciding; ties go to the lower excitation).
+    ``max_excitation=None`` allows every frequency (fidelity only).
+
+    Returns
+    -------
+    float or None
+        The chosen frequency in Hz, or None if no frequency is allowed or the input is unusable.
+    """
+    idx = _ro_freq_excitation_index(frequencies, fidelity, excitation, max_excitation, guard, smooth)[0]
+    return None if idx is None else float(np.asarray(frequencies, dtype=float)[idx])
+
+
+def _ro_freq_excitation_index(frequencies, fidelity, excitation, max_excitation, guard, smooth):
+    """(index or None, smoothed fidelity, allowed mask) for :func:`ro_freq_excitation_select`."""
+    f = np.asarray(frequencies, dtype=float)
+    fid = np.asarray(fidelity, dtype=float)
+    exc = np.asarray(excitation, dtype=float)
+    n = f.size
+    if n == 0 or fid.shape != f.shape or exc.shape != f.shape or not np.all(np.isfinite(f)):
+        return None, np.full(n, np.nan), np.zeros(n, bool)
+    if max_excitation is None:
+        safe = np.isfinite(fid)
+    else:
+        safe = np.isfinite(exc) & (exc <= max_excitation)
+    g = max(int(guard), 0)
+    allowed = np.array([bool(safe[max(0, i - g):i + g + 1].all()) for i in range(n)]) & np.isfinite(fid)
+    fsm = _running_mean(fid, smooth)
+    if not allowed.any():
+        return None, fsm, allowed
+    cand = np.nonzero(allowed)[0]
+    best = max(cand, key=lambda i: (fsm[i], -exc[i] if np.isfinite(exc[i]) else -np.inf))
+    return int(best), fsm, allowed
+
+
+def ro_freq_excitation_fit(dataset, freq_list, max_excitation=0.02, guard=1, smooth=3, plot=False, reference=None):
+    """Readout frequency from a :func:`qqea.experiments.runners.readout_freq_excitation` sweep: the best-fidelity
+    frequency whose readout does not excite the qubit (:func:`ro_freq_excitation_analysis` +
+    :func:`ro_freq_excitation_select`). Prints the choice, its fidelity and excitation, and the best-fidelity frequency
+    with no excitation limit (what a fidelity- or SNR-only optimisation would pick) for comparison.
+
+    Returns
+    -------
+    float or None
+        The chosen readout frequency in Hz, or None if no frequency qualifies (callers then leave the qubit alone).
+    """
+    res = ro_freq_excitation_analysis(dataset)
+    f = np.asarray(freq_list, dtype=float)
+    idx, fsm, allowed = _ro_freq_excitation_index(f, res["fidelity"], res["excitation"], max_excitation, guard, smooth)
+    top = int(np.nanargmax(fsm)) if np.isfinite(fsm).any() else None
+    center = float(reference) if reference is not None else (float(np.mean(f)) if f.size else 0.0)   # x axis: offset from f_r
+    if plot and f.size:
+        off = (f - center) / 1e3
+        fig, (a1, a2) = plt.subplots(2, 1, figsize=(7, 6), sharex=True)
+        a1.plot(off, 100 * res["fidelity"], "s", ms=5, c="C2", label="fidelity")
+        a1.plot(off, 100 * fsm, "-", lw=2, c="C2", label="fidelity, %d-point mean" % smooth)
+        a1.set_ylabel("assignment fidelity (%)", color="C2")
+        a1s = a1.twinx()
+        a1s.plot(off, res["snr"], "o", ms=4, c="C0", label="SNR")
+        a1s.set_ylabel("SNR", color="C0")
+        a2.plot(off, 100 * res["excitation"], "-o", ms=4, c="C1", label="P(2nd = 1 | 1st = 0)")
+        if max_excitation is not None:
+            a2.axhline(100 * max_excitation, ls="--", lw=1, c="gray", label="limit")
+        a2.set_ylabel("readout-induced excitation (%)")
+        a2.set_xlabel(f"readout frequency offset from {center / 1e9:.6f} GHz{' (f_r)' if reference is not None else ''} (kHz)")
+        for a in (a1, a2):
+            if idx is not None:
+                a.axvline(off[idx], c="C3", ls="--", label="chosen %.6f GHz" % (f[idx] / 1e9) if a is a1 else None)
+            if top is not None and top != idx:
+                a.axvline(off[top], c="gray", ls=":", label="best fidelity, no limit" if a is a1 else None)
+        h1, l1 = a1.get_legend_handles_labels(); h2, l2 = a1s.get_legend_handles_labels()
+        a1.legend(h1 + h2, l1 + l2, fontsize=8, loc="upper left")
+        a2.legend(fontsize=8)
+        a1.set_title("Readout frequency: fidelity, SNR and readout-induced excitation")
+        fig.tight_layout()
+        plt.show()
+    if idx is None:
+        print("RO frequency (fidelity + excitation): no frequency with excitation <= %s; not updated." % (
+            "-" if max_excitation is None else "%.2f %%" % (100 * max_excitation)))
+        return None
+    msg = "RO frequency (fidelity + excitation): %.6f GHz, fidelity %.4f (mean %.4f), excitation %.2f %%" % (
+        f[idx] / 1e9, res["fidelity"][idx], fsm[idx], 100 * res["excitation"][idx])
+    if top is not None and top != idx:
+        msg += " | best fidelity with no limit %.6f GHz: mean %.4f, excitation %.2f %%" % (
+            f[top] / 1e9, fsm[top], 100 * res["excitation"][top])
+    print(msg)
+    return float(f[idx])

@@ -29,17 +29,22 @@ from quantify_scheduler.schedules.schedule import Schedule
 
 __all__ = [
     "readout_freq_optimization_schedule",
+    "readout_freq_excitation_schedule",
     "readout_amp_optimization_schedule",
     "readout_len_optimization_schedule",
     "readout_weight_optimization_schedule",
     "drag_calibration_schedule",
     "run_compiled",
     "readout_freq_optimization",
+    "readout_freq_excitation",
     "readout_amp_optimization",
     "readout_len_optimization",
     "readout_weight_optimization",
     "DRAG_calibration_sched",
 ]
+
+# Acquisition bins one readout sequencer holds in BinMode.APPEND; runners that would exceed it split the sweep.
+MAX_APPEND_BINS = 131072
 
 
 # ----------------------------------------------------------------------------
@@ -88,6 +93,33 @@ def readout_freq_optimization_schedule(qubit, frequencies, repetitions=1) -> Sch
     for i, freq in enumerate(_as_1d(frequencies)):
         schedule.add(SetClockFrequency(clock=f"{name}.ro", clock_freq_new=freq))
         _add_ge_pair(schedule, name, 2 * i)
+    schedule.add(IdlePulse(duration=4e-9), label="end")
+    return schedule
+
+
+def readout_freq_excitation_schedule(qubit, frequencies, gap=5e-6, repetitions=1) -> Schedule:
+    """Per readout frequency: a |g> readout followed, ``gap`` after its end, by a second readout, then a |e> readout.
+
+    acq_index 3i = |g>, first readout; 3i+1 = second readout of the same shot; 3i+2 = |e>. All single-shot complex
+    (``SSBIntegrationComplex``, ``BinMode.APPEND``) at frequency i, so the |g>/|e> pair gives the discrimination at that
+    frequency (fidelity, SNR) and the second readout, conditioned on the first one reading |g>, gives the excitation the
+    readout pulse itself causes. The real measure pulse is used for all three, so the excitation is that of the readout
+    as it is run, not of a separate tone.
+    """
+    name = qubit.name
+    schedule = Schedule("Readout frequency and excitation", repetitions)
+    ssb = dict(acq_protocol="SSBIntegrationComplex", bin_mode=BinMode.APPEND)
+    for i, freq in enumerate(_as_1d(frequencies)):
+        schedule.add(SetClockFrequency(clock=f"{name}.ro", clock_freq_new=freq))
+        schedule.add(Reset(name))
+        first = schedule.add(Measure(name, acq_index=3 * i, **ssb))
+        schedule.add(IdlePulse(duration=4e-9), ref_op=first, ref_pt="end")  # TWPA marker: compile pass
+        second = schedule.add(Measure(name, acq_index=3 * i + 1, **ssb), ref_op=first, ref_pt="end", rel_time=gap)
+        schedule.add(IdlePulse(duration=4e-9), ref_op=second, ref_pt="end")  # TWPA marker: compile pass
+        schedule.add(Reset(name))
+        schedule.add(X(qubit=name))
+        excited = schedule.add(Measure(name, acq_index=3 * i + 2, **ssb))
+        schedule.add(IdlePulse(duration=4e-9), ref_op=excited, ref_pt="end")  # TWPA marker: compile pass
     schedule.add(IdlePulse(duration=4e-9), label="end")
     return schedule
 
@@ -160,6 +192,31 @@ def readout_freq_optimization(
 ):
     schedule = readout_freq_optimization_schedule(qubit, frequencies, repetitions)
     return run_compiled(schedule, quantum_device, instrument_coordinator, timeout_sec=90)
+
+
+def readout_freq_excitation(
+    qubit,
+    frequencies: Union[np.ndarray, float],
+    instrument_coordinator,
+    quantum_device,
+    repetitions: int = 1,
+    gap: float = 5e-6,
+    max_bins: int = MAX_APPEND_BINS,
+):
+    """Run :func:`readout_freq_excitation_schedule`, split into as few runs as keep 3 x points x repetitions within
+    ``max_bins`` (the APPEND bin memory of one readout sequencer). Returns one dataset like ``retrieve_acquisition()``:
+    data variable 0, complex, shape (repetitions, 3 x points), columns in the order of the schedule."""
+    import xarray as xr
+
+    freqs = _as_1d(frequencies)
+    per_run = max(1, int(max_bins // (3 * max(int(repetitions), 1))))
+    parts = []
+    for start in range(0, freqs.size, per_run):
+        schedule = readout_freq_excitation_schedule(qubit, freqs[start:start + per_run], gap, repetitions)
+        ds = run_compiled(schedule, quantum_device, instrument_coordinator, timeout_sec=300)
+        parts.append(np.asarray(ds[list(ds.data_vars)[0]].values))
+    data = np.concatenate(parts, axis=1)
+    return xr.Dataset({0: (("repetition", "acq_index_0"), data)})
 
 
 def readout_amp_optimization(
