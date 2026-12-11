@@ -8,9 +8,7 @@ script can change them between runs::
     settings.ACTIVE_RESET = {"engine": "q1asm", "rounds": 4, ...}
 
 Do not ``from qqea.schedules.settings import ISWAP_LEAD``: that copies the value once and later changes are not seen.
-Scripts written for ``pycqed_randomized_benchmarking.utils`` (``_gu.ACTIVE_RESET = ...``) keep working through
-``qqea.compat.rb_utils``, which forwards get and set of every name in ``KNOBS`` to this module; so does
-``qqea.schedules.two_qubit``.
+``qqea.schedules.two_qubit`` forwards get and set of every name in ``KNOBS`` to this module.
 
 ``reset()`` puts every knob back to its default (the values below).
 """

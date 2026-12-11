@@ -2,6 +2,17 @@
 
 Format: [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+- `qqea.fitting.xeb`: two-qubit cross-entropy benchmarking -- random circuits of physical pi/2 layers, vectorised ideal
+  simulation, least-squares F(m) and its decay, speckle purity (incoherent part), and a fit of the applied gate
+  U(theta_p, theta_1, theta_2, phi_ZZ) (iSWAP family with a conditional phase; idle, sqrt-iSWAP and iSWAP alike).
+- `qqea.schedules.xeb`: XEB schedules with the tomography builders' timing (buffer before each layer, both qubits'
+  pulses together, lead + slot, readout right after the last layer, APPEND), an optional external pump-gate marker per
+  slot, and `circuit_string` for the GST acquisition path (bracketed layers: an unbracketed layer is run as two
+  sequential layers).
+
 ## [0.2.0] - 2026-12-03
 
 ### Added

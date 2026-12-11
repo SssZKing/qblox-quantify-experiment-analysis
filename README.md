@@ -45,8 +45,6 @@ src/qqea/
         block_correlation.py      block-correlation Ramsey: SPAM-free PTM eigenvalue magnitudes of an idle block
         plotting.py, units.py, dataset_info.py, saving.py
         fits.py                   the old helpers namespace, re-exporting all of the above
-    compat/                       old lab import paths on top of qqea
-        rb_utils.py               drop-in pycqed_randomized_benchmarking.utils (knob and patch forwarding)
     tomography/                   analysis: tomography
         state.py                  two-qubit density matrices: linear inversion, MLE
         process.py                process tomography: linear inversion, CPTP MLE, SPAM correction, fidelities
@@ -121,16 +119,15 @@ data = process_tomography_schedule(qubits, 5760, exps, identity_reference=True, 
 
 `TomoDesign.legacy()` reproduces the Clifford-index schedule exactly (tested).
 
-### Old scripts: `qqea.compat.rb_utils`
+### Old lab imports
 
-`qqea.compat.rb_utils` is a drop-in replacement for the lab module `pycqed_randomized_benchmarking.utils`: it has every name the old module had, `_gu.ACTIVE_RESET = {...}` (any knob) sets `qqea.schedules.settings`, and a patch such as `_gu._gst_setup = f` or `_gu._run_block_schedule = f` reaches the builders as it did on the old module. `qqea.compat.install_pycqed_utils()` makes `import pycqed_randomized_benchmarking.utils` load it.
-
-Old imports map to new ones as follows:
+Old imports map to new ones as follows (the run-time knobs of the old modules, e.g. `ACTIVE_RESET`, `ISWAP_LEAD`,
+`READOUT_TRIGGER_STAGGER`, are attributes of `qqea.schedules.settings`, read by every builder at call time):
 
 | Old import | New import |
 | --- | --- |
 | `TWPA_schedule` | `qqea.schedules.single_qubit` |
-| `pycqed_randomized_benchmarking.utils` | `qqea.schedules.two_qubit` (or `qqea.compat.rb_utils`, drop-in) |
+| `pycqed_randomized_benchmarking.utils` | `qqea.schedules.two_qubit` (builders); run-time knobs in `qqea.schedules.settings` |
 | `active_reset_q1asm` | `qqea.schedules.active_reset` |
 | `twpa_marker` | `qqea.schedules.twpa` |
 | `pycqed_randomized_benchmarking.clifford_group` | `qqea.schedules.clifford.clifford_group` |

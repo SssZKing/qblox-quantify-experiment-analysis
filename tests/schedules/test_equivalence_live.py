@@ -2,8 +2,8 @@
 
 Every case builds the same schedule twice -- with the LIVE lab modules (``utils.py``, ``TWPA_schedule.py``,
 ``active_reset_q1asm.py``, ``twpa_marker.py`` from the Python-Packages folder, imported by path into this process with
-bytecode writing off; nothing there is modified) and with qqea (through ``qqea.compat.rb_utils``, whose functions are
-the ``qqea.schedules`` functions themselves) -- compiles both to Q1ASM against the same offline quantum device
+bytecode writing off; nothing there is modified) and with qqea (the ``qqea.schedules`` functions, gathered under the
+old module's names by the ``qq`` fixture) -- compiles both to Q1ASM against the same offline quantum device
 (the device fixture of ``conftest.py``, kept outside the repository) and requires:
 
 * identical timing tables (operation, abs_time, duration, port, clock, acquisition flag of every row),
@@ -82,9 +82,29 @@ def live():
 
 @pytest.fixture(scope="module")
 def qq():
-    from qqea.compat import rb_utils
+    """The qqea schedule functions under the names of the lab's utils.py (the modules it was split into). Knobs are set in
+    qqea.schedules.settings by the harness (``knobs``), so they are not part of this namespace."""
+    from qqea.schedules import settings
 
-    return rb_utils
+    class _NS(types.SimpleNamespace):
+        # knob names read / write qqea.schedules.settings (cases assign e.g. m.iSWAP_DELAY on both sides)
+        def __getattribute__(self, name):
+            if name in settings.KNOBS:
+                return getattr(settings, name)
+            return object.__getattribute__(self, name)
+
+        def __setattr__(self, name, value):
+            if name in settings.KNOBS:
+                setattr(settings, name, value)
+            else:
+                object.__setattr__(self, name, value)
+
+    ns = _NS()
+    for m in ("gates", "phase", "rb", "iswap", "tomography", "gst", "active_reset_blocks"):
+        for k, v in vars(importlib.import_module("qqea.schedules." + m)).items():
+            if not (k.startswith("__") and k.endswith("__")) and k not in settings.KNOBS:
+                setattr(ns, k, v)
+    return ns
 
 
 class FakeIC:
@@ -563,17 +583,3 @@ def test_twpa_marker_pass_matches_the_live_pass(live, qq, device, name):
     rows = timing_rows(scheds[0])
     assert any(r[3].startswith("qubit") and r[3].endswith(":switch") for r in rows), "no TWPA marker was added"
     assert_same_compiled(*scheds)
-
-
-def test_compat_exposes_every_name_of_the_live_module(live, qq):
-    live_names = {n for n in dir(live.utils) if not n.startswith("__")}
-    live_names -= {"AC_STARK_PHASE_Q0", "AC_STARK_PHASE_Q1"}      # removed on purpose: read from the edge only
-    missing = sorted(live_names - set(dir(qq)))
-    assert not missing
-    live_public = {n for n in live_names if not n.startswith("_")}
-    assert live_public <= set(qq.__all__)
-    # every knob of the live module has the live default
-    from qqea.schedules import settings
-
-    for name in settings.KNOBS:
-        assert getattr(qq, name) == getattr(live.utils, name), name
